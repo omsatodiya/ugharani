@@ -304,6 +304,66 @@ merged to `main` once CI is green. Each step leaves `uv run pytest` green.
 - 3.3 `scripts/stt_eval.py`: amounts/dates exact match, names, WER; a report file.
 - 3.4 Keyterms and substitution map from the results; re-measure.
 
+#### Phase 3 design (agreed before building, 2026-11-28)
+
+The question: does Prisma, set up as on a call, give our readers the right amount, date, name and
+digits? WER is reported but is not the target; a wrong word that keeps the amount is harmless.
+
+- **Prompts** (`ugharani/lang/gu_prompts.py`, written first): 51 lines a dealer might say. Each
+  one has a kind and the values that must come through: `amounts`, `dated`, `names`, `digits`.
+  Every name and number is made up. `tests/test_prompts.py` checks our own readers get each
+  value from the prompt's text, so a miss is Gnani's and not ours. Three of our reader's gaps
+  showed up at once: "બાર હજાર પાંચસો" reads as 12,000, "નવ્વાણું હજાર નવસો નવ્વાણું" as 99,000,
+  and Hindi "મહીને કે આખિર તક" names no date. They are expected failures until 3.4.
+- **One clip format** for every source: `<root>/<source>/<id>.wav` (16 kHz mono PCM16) beside
+  `<id>.json` with `id, source, speaker, prompt_id, text, lang, recorded_on` (India date, since
+  "પરમ દિવસે" depends on the day) and an optional `region`. Sources: `recorded`, `synthetic`,
+  `fleurs`. The root is `out/stt_data/` (git-ignored); the server keeps `recorded` under
+  `RECORDINGS_DIR` (default `out/stt_data/recorded`).
+- **3.1 Recording page** (`ugharani/recordings.py`, routes in `main.py`, `static/record.*`):
+  - Off unless `RECORD_KEY` is set. Volunteers get `/record.html?k=<RECORD_KEY>`, which is not
+    the owner's `DEMO_KEY`: it records clips and nothing else.
+  - A consent screen first, in Gujarati: what is recorded, why, who hears it (only the owner and
+    the evaluation), how long it is kept, and how to delete. Nothing is recorded before "હા".
+  - A random speaker id in the browser's storage; an optional region (Saurashtra, Ahmedabad,
+    North, South, Kutch). No name, phone or email is asked.
+  - One prompt at a time: record, play back, save or re-record, next. The mic path of the phone
+    page (`mic-worklet.js`) gives 16 kHz PCM16; the browser uploads a WAV.
+  - The server checks the WAV (16 kHz, mono, PCM16, 0.3-20 s) and the prompt id.
+  - "મારા રેકોર્ડિંગ ડિલીટ કરો" deletes all of that speaker's clips. The owner (`DEMO_KEY`) gets a
+    summary, a zip export and delete-all.
+  - Render's free disk is wiped when the server sleeps, so the owner exports the same day
+    (`scripts/stt_data.py pull`).
+- **3.2 Data** (`scripts/stt_data.py`):
+  - `synthetic`: every prompt in 2 Timbre voices (cached). A baseline the same night, before any
+    volunteer records; clean speech, so an upper bound.
+  - `fleurs`: Google FLEURS `gu_in` test split from Hugging Face, converted to the clip format.
+    Read Wikipedia sentences: for WER and names only.
+  - `pull`: the server's export zip into `out/stt_data/recorded`.
+  - IndicVoices needs a gated Hugging Face account; `indicvoices` works with `HF_TOKEN` if the
+    owner has access, else says how to request it.
+- **3.3 Scorer** (`ugharani/hearing.py` for the scoring, `scripts/stt_eval.py` to run it):
+  - Each clip goes through Prisma live with the call's own headers (`gnani.live_headers`,
+    language, ITN, VAD settings), streamed in 32 ms frames at real speed (`--speed` to go
+    faster), then silence, collecting every transcript. Optional `--rest` for the batch API.
+  - Scores per clip: amounts (our reader on the transcript gets every expected amount), date
+    (the same spans as the prompt, from `recorded_on`), names (each name comes through, after
+    transliteration and the name matcher), digits (the digit string is in the transcript, spaces
+    removed), WER and CER after normalising punctuation and digits.
+  - A JSON result and a Markdown report (`out/stt_eval/<run>.md`): accuracy per kind, source,
+    speaker and region, and every miss with what was expected and what was heard.
+  - `--keyterms` (the call's terms, or a file), `--language`, `--substitutions`: the same clips
+    under different settings, to compare.
+  - Credits: each clip is one live session. A run states how many it will open and stops at
+    `--max-sessions` (default 200).
+- **3.4 Fixes from the results** (after the first numbers): our reader's three gaps, keyterms for
+  the words Prisma misses, a substitution map for repeated mishearings, and re-measure. The
+  accuracy target is agreed once the first numbers exist; the plan's proposal is 95% on amounts
+  and dates.
+- **Built by** two agents in their own worktrees, with disjoint files: the recording page (3.1)
+  and the data and scorer (3.2-3.3). The prompts, the merge, 3.4 and the real runs are done on
+  this branch.
+
 ### Phase 4 — `phase-4-speed`
 - 4.1 Per-stage timings saved on each call; shown on the call page.
 - 4.2 `commit` frame on our detector's end of speech.
