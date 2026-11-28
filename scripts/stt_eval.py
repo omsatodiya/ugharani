@@ -8,8 +8,9 @@
 Each clip is one live session with the call's own headers (gnani.live_headers: language, ITN,
 VAD), streamed in 32 ms frames at real speed (--speed to go faster), then 1.5 s of silence; every
 transcript until the stream goes quiet is the heard text. Writes out/stt_eval/<run>.json and
-<run>.md (hearing.report). Each session is paid: the run says how many it will open and refuses
-above --max-sessions.
+<run>.md (hearing.report). Each session is paid: the run says how many it will open (one per
+clip, up to ATTEMPTS per clip with retries) and never opens more than --max-sessions in all: a
+retry past that is not made, and its clip is reported not run.
 """
 
 import argparse
@@ -21,13 +22,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import websockets
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.stdout.reconfigure(encoding="utf-8")
 
-from ugharani import gnani, hearing  # noqa: E402
-from ugharani.followup import DEFAULTS  # noqa: E402
+from ugharani import db, gnani, hearing  # noqa: E402
+from ugharani.config import ledger_db_path  # noqa: E402
+from ugharani.followup import DEFAULTS, get_settings  # noqa: E402
 
 DATA = Path(os.getenv("STT_DATA", "out/stt_data"))
 OUT = Path("out/stt_eval")
@@ -37,9 +37,34 @@ MAX_WAIT = 60.0       # a session never takes longer than this beyond the audio 
 RATE = gnani.TTS_SAMPLE_RATE * 2  # bytes per second of PCM16
 
 
+def business_name() -> tuple[str, str]:
+    """The business name a call says: the owner's saved one if there is a ledger, else the
+    default; and where it came from."""
+    path = Path(ledger_db_path())
+    if path.is_file():
+        conn = db.connect(str(path))
+        try:
+            return get_settings(conn)["business_name_spoken"], f"the owner's, from {path}"
+        finally:
+            conn.close()
+    return DEFAULTS["business_name_spoken"], "the default: no ledger"
+
+
 def call_terms() -> list[str]:
     """What a call sends, minus the customer's name, firm and city (the clip's answers)."""
-    return [DEFAULTS["business_name_spoken"], *hearing.PAYMENT_TERMS]
+    name, where = business_name()
+    print(f"business name: {name} ({where})")
+    return [name, *hearing.PAYMENT_TERMS]
+
+
+def load_substitutions(path: Path) -> list[dict]:
+    """The --substitutions file, checked as Prisma would (ValueError if it isn't a valid map)."""
+    try:
+        rules = json.loads(path.read_text(encoding="utf-8"))
+        gnani.check_substitutions(rules)
+    except (OSError, ValueError, gnani.GnaniError) as e:
+        raise ValueError(f"{path}: {e}") from None
+    return rules
 
 
 def keyterms(option: str) -> list[str] | None:
@@ -114,11 +139,19 @@ async def hear_rest(clip: hearing.Clip, terms: list[str] | None) -> dict:
             "errors": []}
 
 
+BUDGET_USED = "session budget used"
+
+
 async def evaluate(clips: list[hearing.Clip], terms: list[str] | None, substitutions: list[dict] | None = None,
-                   speed: float = 1.0, concurrency: int = 3, rest: bool = False, quiet: float | None = None) -> list[dict]:
-    """Every clip heard and scored, in the clips' order. A failed session is kept with its error."""
+                   speed: float = 1.0, concurrency: int = 3, rest: bool = False, quiet: float | None = None,
+                   max_sessions: int | None = None) -> list[dict]:
+    """Every clip heard and scored, in the clips' order. A failed clip is kept with its error, never
+    scored. At most max_sessions sessions are opened in all, retries included (a REST attempt
+    counts as gnani.STT_ATTEMPTS, as it may retry a busy gateway)."""
     gate = asyncio.Semaphore(max(1, concurrency))
     done = 0
+    cost = gnani.STT_ATTEMPTS if rest else 1
+    budget = {"left": max_sessions if max_sessions is not None else float("inf")}
 
     async def one(clip: hearing.Clip) -> dict:
         nonlocal done
@@ -127,6 +160,11 @@ async def evaluate(clips: list[hearing.Clip], terms: list[str] | None, substitut
             started = time.monotonic()
             got = None
             for attempt in range(ATTEMPTS):  # (a dropped connection is retried, not scored)
+                if budget["left"] < cost:
+                    got = None
+                    result["error"] = BUDGET_USED
+                    break
+                budget["left"] -= cost
                 try:
                     got = await (hear_rest(clip, terms) if rest
                                  else hear_live(clip.pcm(), terms, substitutions, speed, quiet))
@@ -134,19 +172,26 @@ async def evaluate(clips: list[hearing.Clip], terms: list[str] | None, substitut
                         break
                     # (nothing at all for a clip of speech: a session that went quiet, tried again)
                     await asyncio.sleep(RETRY_PAUSE)
-                except (gnani.GnaniError, OSError, websockets.WebSocketException) as e:
+                except Exception as e:  # (any failure is this clip's; Ctrl-C and cancelling still stop the run)
+                    got = None
                     result["error"] = f"{type(e).__name__}: {e}"
                     if attempt + 1 < ATTEMPTS:
                         await asyncio.sleep(RETRY_PAUSE)
-            if got is not None:
+            if got is not None and not got["heard"].strip() and got["errors"]:
+                # (Prisma said only errors: the clip wasn't heard, so it isn't scored as a miss)
+                result.update(error="Prisma sent only errors", stt_errors=got["errors"])
+            elif got is not None:
                 result.pop("error", None)
-                result.update(heard=got["heard"], detected_language_code=got["detected_language_code"],
-                              scores=hearing.score(clip, got["heard"]))
+                try:
+                    result.update(heard=got["heard"], detected_language_code=got["detected_language_code"],
+                                  scores=hearing.score(clip, got["heard"]))
+                except Exception as e:
+                    result.update(scores=None, error=f"scoring failed: {type(e).__name__}: {e}")
                 if got["errors"]:
                     result["stt_errors"] = got["errors"]
             result["seconds"] = round(time.monotonic() - started, 2)
         done += 1
-        failed = result.get("error") or "; ".join(result["scores"]["failed"]) or "ok"
+        failed = result.get("error") or "; ".join((result["scores"] or {}).get("failed", [])) or "ok"
         print(f"[{done}/{len(clips)}] {clip.source}/{clip.id}: {result['heard'] or '(nothing)'}  -> {failed}",
               flush=True)
         return result
@@ -165,7 +210,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='a JSON file: [{"patterns": [...], "replacement": "..."}], at most 10 rules')
     parser.add_argument("--language", help="override STT_LANGUAGE for this run (e.g. indic-auto)")
     parser.add_argument("--rest", action="store_true", help="the batch API (gnani.transcribe) instead")
-    parser.add_argument("--max-sessions", type=int, default=200)
+    parser.add_argument("--max-sessions", type=int, default=200,
+                        help="never open more sessions than this, retries included (default 200)")
     parser.add_argument("--run", default=datetime.now().strftime("%Y%m%d-%H%M"), help="name of the result files")
     parser.add_argument("--data", type=Path, default=DATA, help=argparse.SUPPRESS)
     parser.add_argument("--out", type=Path, default=OUT, help=argparse.SUPPRESS)
@@ -173,30 +219,37 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.speed <= 0:
         parser.error("--speed must be above 0")
+    substitutions = None
+    if args.substitutions:
+        try:
+            substitutions = load_substitutions(args.substitutions)
+        except ValueError as e:
+            parser.error(f"--substitutions: {e}")
+    if substitutions and args.rest:
+        parser.error("--substitutions is for the live API")
     sources = [s.strip() for s in args.source.split(",") if s.strip()] if args.source else None
     clips = hearing.load_clips(args.data, sources)[:args.limit]
     if not clips:
         print(f"no clips under {args.data} (scripts/stt_data.py makes them)")
         return 0
     terms = keyterms(args.keyterms)
-    substitutions = json.loads(args.substitutions.read_text(encoding="utf-8")) if args.substitutions else None
-    if substitutions and args.rest:
-        parser.error("--substitutions is for the live API")
     if args.language:
         os.environ["STT_LANGUAGE"] = args.language
     what = "REST requests" if args.rest else "live Prisma sessions"
-    print(f"{len(clips)} clips: {len(clips)} {what} ({gnani.stt_languages()}, keyterms={args.keyterms}"
+    cost = gnani.STT_ATTEMPTS if args.rest else 1  # (a REST attempt may retry a busy gateway)
+    need, worst = len(clips) * cost, len(clips) * cost * ATTEMPTS
+    print(f"{len(clips)} clips: {need} {what}, at worst {worst} with retries; at most {args.max_sessions} "
+          f"(--max-sessions) ({gnani.stt_languages()}, keyterms={args.keyterms}"
           f"{', substitutions' if substitutions else ''}, {args.concurrency} at a time, speed {args.speed}x)")
-    if len(clips) > args.max_sessions:
-        print(f"refused: {len(clips)} is above --max-sessions {args.max_sessions}")
+    if need > args.max_sessions:
+        print(f"refused: {need} is above --max-sessions {args.max_sessions}")
         return 2
     # gnani._spend caps paid calls per process (a public server's guard); this run has its own cap.
-    # (REST may retry once on a busy gateway.)
-    need = len(clips) * (gnani.STT_ATTEMPTS if args.rest else 1)
     os.environ["GNANI_DAILY_LIMIT"] = str(max(int(os.getenv("GNANI_DAILY_LIMIT", "150")),
-                                             need * ATTEMPTS + 5))  # (retries open sessions too)
+                                             min(worst, args.max_sessions) + 5))
 
-    results = asyncio.run(evaluate(clips, terms, substitutions, args.speed, args.concurrency, args.rest))
+    results = asyncio.run(evaluate(clips, terms, substitutions, args.speed, args.concurrency, args.rest,
+                                   max_sessions=args.max_sessions))
     args.out.mkdir(parents=True, exist_ok=True)
     settings = {"run": args.run, "language": gnani.stt_languages(), "keyterms": terms, "substitutions": substitutions,
                 "rest": args.rest, "speed": args.speed, "at": datetime.now().isoformat(timespec="seconds")}

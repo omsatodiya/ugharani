@@ -193,8 +193,8 @@ Chrome with a fake mic and checks the clips that land on disk.
 To score them, and the other clip sets (`docs/hearing.md` has the results so far):
 
 ```bash
-uv run python scripts/stt_data.py synthetic --voices Tarika,Riyaa   # the prompts in 2 Timbre voices
+uv run python scripts/stt_data.py synthetic --voices Tarika,Riyaa   # the prompts in 2 Timbre voices (paid: 1 Timbre request per new clip)
 uv run python scripts/stt_data.py fleurs --limit 40                 # Google FLEURS gu_in, read speech
-uv run python scripts/stt_data.py pull https://<server> --key <DEMO_KEY>
-uv run python scripts/stt_eval.py --run NAME [--source recorded]    # Prisma live, as on a call
+uv run python scripts/stt_data.py pull https://<server> --key <DEMO_KEY>   # mirrors the server's recordings
+uv run python scripts/stt_eval.py --run NAME [--source recorded]    # paid: 1 Gnani live session per clip (2 if retried), as on a call
 ```

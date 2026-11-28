@@ -33,7 +33,19 @@ from ugharani.lang.gu_prompts import PROMPTS  # noqa: E402
 ROOT = Path(os.getenv("STT_DATA", "out/stt_data"))
 FLEURS = "https://huggingface.co/datasets/google/fleurs/resolve/main/data/gu_in"
 INDICVOICES = "ai4bharat/IndicVoices"
+PAGE = 100  # the most rows Hugging Face's rows API gives a request
 csv.field_size_limit(sys.maxsize)
+
+
+def _have(folder: Path) -> set[str]:
+    """Clips already made: both the .wav and the .json (a write cut short is made again)."""
+    return {p.stem for p in folder.glob("*.wav") if p.with_suffix(".json").exists()}
+
+
+def _ok(resp: httpx.Response, what: str) -> None:
+    """Stop with the HTTP status (not a parse error) if a download failed."""
+    if resp.status_code != 200:
+        raise SystemExit(f"{what} failed: HTTP {resp.status_code}")
 
 
 # ---------- synthetic: Timbre ----------
@@ -48,11 +60,12 @@ async def synthetic(voices: list[str], limit: int | None, root: Path = ROOT) -> 
     """Each prompt in each voice; returns how many Timbre requests were made."""
     made = 0
     today = clock.real_today().isoformat()
+    have = _have(root / "synthetic")
     for voice in voices:
         for p in PROMPTS[:limit]:
             clip = hearing.Clip(id=f"{p.id}-{voice.lower()}", source="synthetic", speaker=voice, text=p.text,
                                 lang=p.lang, recorded_on=today, prompt_id=p.id)
-            if (root / "synthetic" / f"{clip.id}.wav").exists():
+            if clip.id in have:
                 continue
             pcm = b"".join([c async for c in gnani.synthesize_stream(p.text, voice=voice)])
             hearing.write_clip(root, clip, await _trim(pcm))
@@ -83,10 +96,10 @@ def fleurs_clip(name: str, row: dict, wav: bytes, root: Path = ROOT) -> hearing.
 def fleurs(split: str, limit: int | None, root: Path = ROOT) -> int:
     with httpx.Client(follow_redirects=True, timeout=60) as client:
         resp = client.get(f"{FLEURS}/{split}.tsv")
-        resp.raise_for_status()
+        _ok(resp, f"FLEURS {split}.tsv")
         rows = fleurs_rows(resp.text)
         print(f"FLEURS gu_in {split}: {len(rows)} clips listed")
-        have = {p.stem for p in (root / "fleurs").glob("*.wav")}
+        have = _have(root / "fleurs")
         wanted = len(rows) if limit is None else limit
         done = sum(Path(n).stem in have for n in rows)
         if done >= wanted:
@@ -95,7 +108,7 @@ def fleurs(split: str, limit: int | None, root: Path = ROOT) -> int:
         made = 0
         # The audio is one tar (~550 MB for test): read it as it downloads, stop once there are enough.
         with client.stream("GET", f"{FLEURS}/audio/{split}.tar.gz") as audio:
-            audio.raise_for_status()
+            _ok(audio, f"FLEURS {split}.tar.gz")
             reader = _Stream(audio.iter_bytes(1 << 16))
             with tarfile.open(fileobj=reader, mode="r|gz") as tar:
                 for member in tar:
@@ -136,10 +149,13 @@ class _Stream(io.RawIOBase):
 # ---------- pull: the recording page's export ----------
 
 def unpack(data: bytes, root: Path = ROOT) -> int:
-    """The export zip's wav + json pairs into <root>/recorded (names flattened, nothing else kept)."""
+    """The export zip's wav + json pairs into <root>/recorded (names flattened, nothing else kept).
+    The folder then mirrors the export: a local clip that isn't in it (a volunteer deleted it on
+    the server) is removed."""
     folder = root / "recorded"
     folder.mkdir(parents=True, exist_ok=True)
     count = 0
+    names = set()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         for info in z.infolist():
             name = Path(info.filename).name
@@ -153,6 +169,12 @@ def unpack(data: bytes, root: Path = ROOT) -> int:
             else:
                 count += 1
             (folder / name).write_bytes(body)
+            names.add(name)
+    gone = [p for p in folder.iterdir() if p.suffix in (".wav", ".json") and p.name not in names]
+    for p in gone:
+        p.unlink()
+    if gone:
+        print(f"removed {len({p.stem for p in gone})} local recordings not in the export")
     return count
 
 
@@ -174,31 +196,46 @@ def indicvoices(limit: int, root: Path = ROOT) -> int:
         print(how)
         return 0
     headers = {"Authorization": f"Bearer {token}"}
-    params = {"dataset": INDICVOICES, "config": "gujarati", "split": "valid", "offset": 0, "length": min(limit, 100)}
-    resp = httpx.get("https://datasets-server.huggingface.co/rows", params=params, headers=headers, timeout=60)
-    if resp.status_code != 200:
-        print(f"IndicVoices not accessible with this token (HTTP {resp.status_code}). {how}")
-        return 0
     made = 0
-    for item in resp.json().get("rows", []):
-        row = item.get("row", {})
-        audio = row.get("audio_filepath") or row.get("audio")
-        src = (audio[0] if isinstance(audio, list) and audio else audio or {}).get("src") if audio else None
-        text = row.get("text") or row.get("verbatim") or row.get("normalized") or ""
-        if not src or not text:
-            continue
-        wav = httpx.get(src, timeout=60, follow_redirects=True).content
-        try:
-            pcm, rate = hearing.to_pcm16(wav)
-        except ValueError as e:
-            print(f"  skipped row {item.get('row_idx')}: {e} (this script reads WAV only)")
-            continue
-        clip = hearing.Clip(id=f"iv-{item.get('row_idx')}", source="indicvoices",
-                            speaker=str(row.get("speaker_id") or "?"), text=text, lang="gu",
-                            recorded_on=clock.real_today().isoformat(), region=row.get("district") or None)
-        hearing.write_clip(root, clip, hearing.resample(pcm, rate))
-        made += 1
+    offset = 0
+    while offset < limit:  # (a page of PAGE rows at a time)
+        params = {"dataset": INDICVOICES, "config": "gujarati", "split": "valid", "offset": offset,
+                  "length": min(limit - offset, PAGE)}
+        resp = httpx.get("https://datasets-server.huggingface.co/rows", params=params, headers=headers, timeout=60)
+        if resp.status_code != 200:
+            print(f"IndicVoices not accessible with this token (HTTP {resp.status_code}). {how}" if offset == 0
+                  else f"IndicVoices rows from {offset}: HTTP {resp.status_code}; stopped")
+            break
+        rows = resp.json().get("rows", [])
+        for item in rows:
+            made += _indicvoices_row(item, root)
+        if len(rows) < params["length"]:
+            break  # (the end of the split)
+        offset += len(rows)
     return made
+
+
+def _indicvoices_row(item: dict, root: Path) -> int:
+    row = item.get("row", {})
+    audio = row.get("audio_filepath") or row.get("audio")
+    src = (audio[0] if isinstance(audio, list) and audio else audio or {}).get("src") if audio else None
+    text = row.get("text") or row.get("verbatim") or row.get("normalized") or ""
+    if not src or not text:
+        return 0
+    resp = httpx.get(src, timeout=60, follow_redirects=True)
+    if resp.status_code != 200:
+        print(f"  skipped row {item.get('row_idx')}: audio download HTTP {resp.status_code}")
+        return 0
+    try:
+        pcm, rate = hearing.to_pcm16(resp.content)
+    except ValueError as e:
+        print(f"  skipped row {item.get('row_idx')}: {e} (this script reads WAV only)")
+        return 0
+    clip = hearing.Clip(id=f"iv-{item.get('row_idx')}", source="indicvoices",
+                        speaker=str(row.get("speaker_id") or "?"), text=text, lang="gu",
+                        recorded_on=clock.real_today().isoformat(), region=row.get("district") or None)
+    hearing.write_clip(root, clip, hearing.resample(pcm, rate))
+    return 1
 
 
 def main() -> None:

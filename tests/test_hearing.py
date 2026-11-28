@@ -62,6 +62,48 @@ def test_digits_with_spaces_and_gujarati_numerals():
     assert hearing.score(meta("u02"), "ચેક નંબર 3962")["digits_ok"] is False
 
 
+def test_digits_must_be_a_whole_group():
+    # the target is a whole digit run, not a piece of a longer one
+    assert hearing.score(meta("u03"), "છેલ્લા ચાર આંકડા છે 1990.")["digits_ok"] is True
+    assert hearing.score(meta("u03"), "છેલ્લા ચાર આંકડા છે 19901.")["digits_ok"] is False
+    assert hearing.score(meta("u03"), "છેલ્લા ચાર આંકડા છે 11990")["digits_ok"] is False
+    assert hearing._digit_groups("16 અને 6") == ["16", "6"]
+    assert hearing._digit_groups("45, 28 71 છે") == ["452871"]
+
+
+def test_digits_said_as_words():
+    # the prompts' own texts: a digit word counts in a run of two or more, or beside digits
+    assert hearing.score(meta("u01"), "UTR નંબર છે ચાર પાંચ બે આઠ સાત એક.")["digits_ok"] is True
+    assert hearing.score(meta("u02"), "ચેક નંબર શૂન્ય શૂન્ય ત્રણ નવ છ બે.")["digits_ok"] is True
+    assert hearing.score(meta("u03"), "છેલ્લા ચાર આંકડા છે એક નવ નવ શૂન્ય.")["digits_ok"] is True
+    assert hearing.score(meta("u02"), "ચેક નંબર 0039 છે બે")["digits_ok"] is False  # "છે" is not "છ"
+    assert hearing._digit_groups("चार पांच दो आठ सात एक") == ["452871"]  # Hindi, Devanagari
+    assert hearing._digit_groups("zero zero three nine six two") == ["003962"]
+    assert hearing._digit_groups("45 બે 71") == ["45271"]
+    assert hearing._digit_groups("છેલ્લા ચાર આંકડા") == []
+
+
+def test_a_longer_name_that_starts_with_the_name_is_not_it():
+    assert not hearing._name_heard("રમેશ", "રમેશ્વર પટેલ બોલું છું")
+    assert not hearing._name_heard("રમેશ", "Rameshwar બોલું છું")
+    assert not hearing._name_heard("રમેશભાઈ", "રમેશ્વરભાઈ બોલું છું")
+    for heard in ["રમેશ બોલું છું", "રમેશભાઈ", "રમેશ ભાઈ", "રમેશની દુકાન", "રમેશબેન", "Ramesh"]:
+        assert hearing._name_heard("રમેશ", heard), heard
+    assert hearing._name_heard("પોલીપ્લાસ્ટ", "પોલીપ્લાસ્ટમાંથી ફોન")  # two case endings
+    assert hearing._name_heard("ગોંડલ", "ગોંડળથી")  # a similar whole word, with its ending
+
+
+def test_a_clip_without_a_recording_day_uses_the_india_day(monkeypatch):
+    monkeypatch.setenv("UGHARANI_TODAY", DAY)
+    assert hearing.score(meta("d01", recorded_on=""), "પરમ દિવસે")["date_ok"] is True
+    assert hearing._day("") == hearing.clock.today()
+
+
+def test_every_prompt_scores_on_its_own_text():
+    for p in hearing.BY_ID.values():
+        assert hearing.score(meta(p.id), p.text)["failed"] == [], p.id
+
+
 def test_date_same_and_different():
     assert hearing.score(meta("d01"), "પરમ દિવસે પેમેન્ટ થઈ જશે.")["date_ok"] is True
     s = hearing.score(meta("d01"), "કાલે પેમેન્ટ થઈ જશે.")
@@ -161,6 +203,86 @@ def test_pull_unpacks_the_export(tmp_path):
     assert not (tmp_path / "evil.py").exists() and not (tmp_path.parent / "evil.py").exists()
 
 
+def test_pull_mirrors_the_export(tmp_path, capsys):
+    def export(*ids):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for i in ids:
+                z.writestr(f"recorded/{i}.wav", hearing.wav_bytes(tone()))
+                z.writestr(f"recorded/{i}.json", json.dumps({"id": i, "speaker": "ab12", "prompt_id": "a01",
+                                                             "text": "સાડા ત્રણ લાખ", "recorded_on": DAY}))
+        return buf.getvalue()
+
+    assert stt_data.unpack(export("a01-ab12", "a02-ab12"), tmp_path) == 2
+    assert stt_data.unpack(export("a01-ab12"), tmp_path) == 1  # a02 was deleted on the server
+    assert [c.id for c in hearing.load_clips(tmp_path)] == ["a01-ab12"]
+    assert not (tmp_path / "recorded" / "a02-ab12.json").exists()
+    assert "removed 1 local recordings" in capsys.readouterr().out
+
+
+def test_synthetic_redoes_a_clip_cut_short(monkeypatch, tmp_path):
+    made = []
+
+    async def synthesize_stream(text, voice=None, speed=None):
+        made.append(text)
+        yield tone()
+
+    async def trim(pcm):
+        return pcm
+
+    monkeypatch.setattr(stt_data.gnani, "synthesize_stream", synthesize_stream)
+    monkeypatch.setattr(stt_data, "_trim", trim)
+    first = stt_data.PROMPTS[0]
+    (tmp_path / "synthetic").mkdir()
+    (tmp_path / "synthetic" / f"{first.id}-tarika.wav").write_bytes(b"half")  # no .json: interrupted
+    assert asyncio.run(stt_data.synthetic(["Tarika"], 1, tmp_path)) == 1
+    assert asyncio.run(stt_data.synthetic(["Tarika"], 1, tmp_path)) == 0  # both files now: kept
+    assert len(made) == 1
+
+
+def _transport(monkeypatch, handler):
+    """httpx in stt_data answered by handler(request) -> httpx.Response, no network."""
+    import httpx
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+    monkeypatch.setattr(stt_data.httpx, "Client", lambda **kw: real_client(transport=transport, **kw))
+
+    def get(url, **kw):
+        with real_client(transport=transport, follow_redirects=True) as c:
+            return c.get(url, params=kw.get("params"), headers=kw.get("headers"))
+
+    monkeypatch.setattr(stt_data.httpx, "get", get)
+
+
+def test_fleurs_reports_a_failed_download(monkeypatch, tmp_path):
+    import httpx
+    _transport(monkeypatch, lambda request: httpx.Response(404, text="<html>not found</html>"))
+    with pytest.raises(SystemExit, match="HTTP 404"):
+        stt_data.fleurs("test", 2, tmp_path)
+
+
+def test_indicvoices_pages_and_reports_a_failed_row(monkeypatch, tmp_path, capsys):
+    import httpx
+    asked = []
+
+    def handler(request):
+        if request.url.host == "datasets-server.huggingface.co":
+            offset, length = int(request.url.params["offset"]), int(request.url.params["length"])
+            asked.append((offset, length))
+            rows = [{"row_idx": i, "row": {"audio": [{"src": f"https://cdn.test/{i}.wav"}], "text": "ક"}}
+                    for i in range(offset, min(offset + length, 130))]
+            return httpx.Response(200, json={"rows": rows})
+        if request.url.path == "/7.wav":
+            return httpx.Response(403)
+        return httpx.Response(200, content=hearing.wav_bytes(tone(0.01)))
+
+    _transport(monkeypatch, handler)
+    monkeypatch.setenv("HF_TOKEN", "t")
+    assert stt_data.indicvoices(150, tmp_path) == 129  # 130 rows in the split, one refused
+    assert asked == [(0, 100), (100, 50)]
+    assert "skipped row 7: audio download HTTP 403" in capsys.readouterr().out
+
+
 def test_indicvoices_without_a_token_says_how(monkeypatch, capsys, tmp_path):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     assert stt_data.indicvoices(5, tmp_path) == 0
@@ -206,6 +328,8 @@ def fake_prisma(monkeypatch, tmp_path):
         yield FakeSTT(heard, len(tone(0.5)))
 
     monkeypatch.setattr(gnani, "live_stt", live_stt)
+    monkeypatch.setenv("LEDGER_DB", str(tmp_path / "no-ledger.db"))  # (the default business name)
+    monkeypatch.setenv("GNANI_DAILY_LIMIT", "150")  # (a run raises it; restored after the test)
     return opened, heard
 
 
@@ -304,6 +428,113 @@ def test_max_sessions_refuses_before_opening_any(fake_prisma, tmp_path, capsys):
     assert "3 live Prisma sessions" in out and "refused" in out
 
 
+def _clips(tmp_path, n=1):
+    for k in range(n):
+        hearing.write_clip(tmp_path, hearing.Clip(id=f"d01-{k}", source="synthetic", speaker="x", text="પરમ દિવસે",
+                                                  recorded_on=DAY, prompt_id="d01"), tone())
+    return hearing.load_clips(tmp_path)
+
+
+def _fake_hear(monkeypatch, answer):
+    """hear_live replaced by answer(clip_index, try_number) -> dict, or raising."""
+    tries = []
+
+    async def hear_live(pcm, terms, substitutions=None, speed=1.0, quiet=None):
+        tries.append(pcm)
+        return answer(len(tries))
+
+    monkeypatch.setattr(stt_eval, "hear_live", hear_live)
+    monkeypatch.setattr(stt_eval, "RETRY_PAUSE", 0)
+    return tries
+
+
+def _got(heard, errors=()):
+    return {"heard": heard, "detected_language_code": "gu-IN", "errors": list(errors)}
+
+
+def test_any_failure_stays_with_its_clip(monkeypatch, tmp_path):
+    def answer(n):
+        if n <= 2:
+            raise ValueError("odd payload")  # (not a network error: still only this clip's)
+        return _got("પરમ દિવસે")
+
+    _fake_hear(monkeypatch, answer)
+    first, second = asyncio.run(stt_eval.evaluate(_clips(tmp_path, 2), None, concurrency=1))
+    assert first["scores"] is None and "ValueError: odd payload" in first["error"]
+    assert second["scores"]["date_ok"] is True
+
+
+def test_ctrl_c_still_stops_the_run(monkeypatch, tmp_path):
+    def answer(n):
+        raise KeyboardInterrupt
+
+    _fake_hear(monkeypatch, answer)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(stt_eval.evaluate(_clips(tmp_path), None))
+
+
+def test_a_last_attempt_that_failed_is_not_scored(monkeypatch, tmp_path):
+    def answer(n):
+        if n == 1:
+            return _got("")
+        raise gnani.GnaniError("live STT closed mid-clip")
+
+    _fake_hear(monkeypatch, answer)
+    [r] = asyncio.run(stt_eval.evaluate(_clips(tmp_path), None))
+    assert r["scores"] is None and "mid-clip" in r["error"]
+
+
+def test_only_prisma_errors_is_not_run(monkeypatch, tmp_path):
+    tries = _fake_hear(monkeypatch, lambda n: _got("", ["audio format not supported"]))
+    [r] = asyncio.run(stt_eval.evaluate(_clips(tmp_path), None))
+    assert len(tries) == 2 and r["scores"] is None
+    assert r["stt_errors"] == ["audio format not supported"]
+    md = hearing.report([r])
+    assert "## Not run (1)" in md and "audio format not supported" in md
+
+
+def test_the_session_budget_counts_retries(monkeypatch, tmp_path):
+    tries = _fake_hear(monkeypatch, lambda n: _got(""))  # every session hears nothing: each wants a retry
+    results = asyncio.run(stt_eval.evaluate(_clips(tmp_path, 3), None, concurrency=3, max_sessions=4))
+    assert len(tries) == 4
+    assert [r.get("error") for r in results].count(stt_eval.BUDGET_USED) == 2
+    assert all(r["scores"] is None for r in results if r.get("error"))
+
+
+def test_the_run_states_the_worst_case(fake_prisma, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("LEDGER_DB", str(tmp_path / "none.db"))
+    opened, _ = fake_prisma
+    _clips(tmp_path / "data", 2)
+    stt_eval.main(["--data", str(tmp_path / "data"), "--out", str(tmp_path / "out"), "--max-sessions", "1"])
+    out = capsys.readouterr().out
+    assert "2 clips: 2 live Prisma sessions, at worst 4 with retries" in out and opened == []
+
+
+@pytest.mark.parametrize("body", ["{not json", '{"patterns": ["x"], "replacement": "y"}',
+                                  '[{"patterns": ["x"]}]', json.dumps([{"patterns": ["x"], "replacement": "y"}] * 11)])
+def test_a_bad_substitutions_file_stops_before_any_session(fake_prisma, tmp_path, body):
+    opened, _ = fake_prisma
+    _clips(tmp_path / "data")
+    (tmp_path / "subs.json").write_text(body, encoding="utf-8")
+    with pytest.raises(SystemExit) as e:
+        stt_eval.main(["--data", str(tmp_path / "data"), "--out", str(tmp_path / "out"),
+                       "--substitutions", str(tmp_path / "subs.json")])
+    assert e.value.code == 2 and opened == []
+
+
+def test_call_keyterms_use_the_owners_business_name(tmp_path, monkeypatch, capsys):
+    from ugharani import db, followup
+    monkeypatch.setenv("LEDGER_DB", str(tmp_path / "missing.db"))
+    assert stt_eval.keyterms("call")[0] == followup.DEFAULTS["business_name_spoken"]
+    assert "default" in capsys.readouterr().out
+    monkeypatch.setenv("LEDGER_DB", str(tmp_path / "ledger.db"))
+    conn = db.connect()
+    followup.update_settings(conn, {"business_name_spoken": "શ્રીજી ટ્રેડર્સ"})
+    conn.close()
+    assert stt_eval.keyterms("call")[0] == "શ્રીજી ટ્રેડર્સ"
+    assert "owner's" in capsys.readouterr().out
+
+
 def test_keyterms_options(tmp_path):
     assert stt_eval.keyterms("none") is None
     (tmp_path / "terms.txt").write_text("RTGS\n\nગોંડલ\n", encoding="utf-8")
@@ -328,3 +559,24 @@ def test_live_headers_with_substitutions(monkeypatch):
     assert headers["substitution_map"].isascii()  # (headers are ASCII)
     with pytest.raises(gnani.GnaniError):
         gnani.live_headers(None, rules * 11)
+
+
+@pytest.mark.parametrize("bad", [{"patterns": ["x"]}, [{"patterns": "x", "replacement": "y"}],
+                                 [{"patterns": [], "replacement": "y"}], [{"patterns": ["x"]}],
+                                 [{"patterns": ["x"], "replacement": 1}], ["x"]])
+def test_bad_substitution_maps_are_refused(bad):
+    with pytest.raises(gnani.GnaniError):
+        gnani.check_substitutions(bad)
+
+
+def test_a_bad_map_is_refused_before_it_costs_a_call(monkeypatch):
+    monkeypatch.setenv("GNANI_API_KEY", "k")
+    monkeypatch.setattr(gnani, "_calls", {})
+
+    async def go():
+        async with gnani.live_stt(None, [{"patterns": ["x"], "replacement": "y"}] * 11):
+            pass
+
+    with pytest.raises(gnani.GnaniError, match="at most"):
+        asyncio.run(go())
+    assert sum(gnani._calls.values()) == 0

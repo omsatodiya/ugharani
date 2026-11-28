@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 
-from ugharani import dates, guard, names
+from ugharani import clock, dates, guard, names
 from ugharani.lang import gu
 from ugharani.lang.gu_prompts import BY_ID
 
@@ -206,38 +206,83 @@ def cer(expected: str, heard: str) -> float:
     return _edits(ref, hyp) / max(1, len(ref))
 
 
+# What may follow a name in a heard word: a title, then up to two case endings ("મનીષભાઈનો",
+# "પોલીપ્લાસ્ટમાંથી"). A longer word that merely starts with the name ("રમેશ્વર") is another name.
+CASE_ENDINGS = ("નાં", "નો", "ના", "ની", "નું", "ને", "એ", "ે", "માં", "થી")
+TITLES = ("ભાઈ", "ભાઇ", "બેન")
+
+
+def _stems(word: str) -> set[str]:
+    """The word, and the word without a title and/or case endings."""
+    out, frontier = {word}, {word}
+    for _ in range(2):
+        frontier = {w[:-len(e)] for w in frontier for e in CASE_ENDINGS if w.endswith(e) and len(w) > len(e)}
+        out |= frontier
+    return out | {w[:-len(t)] for w in out for t in TITLES if w.endswith(t) and len(w) > len(t)}
+
+
 def _name_heard(name: str, heard: str) -> bool:
-    """The name, an alias of it, or a Gujarati word that the name matcher takes for it (with any
-    case ending: "ગોંડલથી", "મનીષભાઈનો")."""
+    """The name, an alias of it, the name with a title or case ending ("ગોંડલથી", "મનીષભાઈનો"), or
+    a whole word that the name matcher takes for it ("ગોંડળ"). Not a longer name it starts."""
     text = normalize(heard)
     squashed = text.replace(" ", "")
     key = normalize(name)
-    if key.replace(" ", "") in squashed:
-        return True
     if any(normalize(a).replace(" ", "") in squashed for a in ALIASES.get(key, [])):
         return True
     if key.isascii():
-        return False  # a Latin term: exact or an alias, not "similar"
-    target = names.normalize(key)
-    if not target:
+        return key.replace(" ", "") in squashed  # a Latin term: exact or an alias, not "similar"
+    if not names.normalize(key):
         return False
-    for word in text.split():
-        for end in range(max(1, len(key) - 2), len(word) + 1):
-            if names.similarity(word[:end], key) >= 0.75:
+    target = key.replace(" ", "")
+    words = text.split()
+    for size in range(1, len(key.split()) + 2):  # (a name may come back split or joined)
+        for i in range(len(words) - size + 1):
+            stems = _stems("".join(words[i:i + size]))
+            if target in stems or any(names.similarity(s, key) >= 0.75 for s in stems):
                 return True
-        if names.match(word, [key]):
-            return True
     return False
 
 
-def _digits_in(text: str) -> str:
-    return re.sub(r"[\s,.\-/]", "", text.translate(dates.DEVANAGARI).translate(GUJARATI_DIGITS))
+# Digits said one by one, as words: Gujarati, Hindi (Devanagari reads as Gujarati after
+# normalize) and English.
+DIGIT_WORDS = {
+    **dict.fromkeys(["શૂન્ય", "શુન્ય", "ઝીરો", "zero"], "0"),
+    **dict.fromkeys(["એક", "one"], "1"),
+    **dict.fromkeys(["બે", "દો", "two"], "2"),
+    **dict.fromkeys(["ત્રણ", "તીન", "three"], "3"),
+    **dict.fromkeys(["ચાર", "four"], "4"),
+    **dict.fromkeys(["પાંચ", "પાઁચ", "five"], "5"),
+    **dict.fromkeys(["છ", "છહ", "છઃ", "six"], "6"),
+    **dict.fromkeys(["સાત", "seven"], "7"),
+    **dict.fromkeys(["આઠ", "eight"], "8"),
+    **dict.fromkeys(["નવ", "નૌ", "nine"], "9"),
+}
+
+
+def _digit_groups(text: str) -> list[str]:
+    """Each run of digits in the text, with spaces and commas inside the run removed ("45 28 71"
+    is one group). Digit words count in a run of two or more, or beside digits ("ચાર પાંચ બે"
+    is 452; the "ચાર" of "છેલ્લા ચાર આંકડા" is a word)."""
+    groups, run = [], []
+
+    def close():
+        if len(run) > 1 or (run and run[0].isdigit()):
+            groups.append("".join(t if t.isdigit() else DIGIT_WORDS[t] for t in run))
+        run.clear()
+
+    for token in normalize(text).split():
+        if token.isdigit() or token in DIGIT_WORDS:
+            run.append(token)
+        else:
+            close()
+    close()
+    return groups
 
 
 def _day(value) -> date:
     if isinstance(value, date):
         return value
-    return date.fromisoformat(value) if value else date.today()
+    return date.fromisoformat(value) if value else clock.today()  # (the India day)
 
 
 def score(clip_meta, transcript: str) -> dict:
@@ -270,7 +315,7 @@ def score(clip_meta, transcript: str) -> dict:
         if missing:
             out["failed"].append(f"names {', '.join(missing)}")
     if prompt.digits:
-        out["digits_ok"] = prompt.digits in _digits_in(heard)
+        out["digits_ok"] = prompt.digits in _digit_groups(heard)
         if not out["digits_ok"]:
             out["failed"].append(f"digits {prompt.digits}")
     return out
@@ -349,7 +394,8 @@ def report(results: list[dict], title: str = "Prisma hearing") -> str:
                      f"{_md('; '.join(r['scores']['failed']))} |")
     errors = [r for r in results if not r.get("scores")]
     if errors:
-        lines += ["", f"## Not run ({len(errors)})", "", "| id | error |", "|---|---|"]
+        lines += ["", f"## Not run ({len(errors)})", "", "| id | error | Prisma's errors |", "|---|---|---|"]
         for r in errors:
-            lines.append(f"| {r['meta'].get('source')}/{r['meta'].get('id')} | {_md(r.get('error'))} |")
+            lines.append(f"| {r['meta'].get('source')}/{r['meta'].get('id')} | {_md(r.get('error'))} | "
+                         f"{_md('; '.join(r.get('stt_errors') or [])) or '-'} |")
     return "\n".join(lines) + "\n"
