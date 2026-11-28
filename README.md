@@ -163,3 +163,22 @@ uv run python scripts/bundle_clips.py --synthesize   # also make missing ones (1
 link can't drain the credits. `LIVE_CALLS_PER_DAY` (default 10) caps answered calls from the
 public link; the owner adds `?k=<DEMO_KEY>` to the app or phone page and is never counted or
 refused. `.github/workflows/keep-awake.yml` pings the free server every 10 minutes during the day.
+
+## Recording page (Phase 3)
+
+Volunteers read the 50 prompts of `ugharani/lang/gu_prompts.py` at `/record.html`, so we can
+measure how well Prisma hears real Gujarati. It is off unless `RECORD_KEY` is set.
+
+1. Set `RECORD_KEY` (any long random string, not the `DEMO_KEY`) in the Render dashboard.
+2. Share `https://<server>/record.html?k=<RECORD_KEY>`. That key can only record and delete
+   its own clips. The page asks for consent first and no name, phone or email.
+3. Export the same day: Render's free disk is wiped when the server sleeps.
+   `GET /record/export?k=<DEMO_KEY>` downloads every clip as a zip
+   (`scripts/stt_data.py pull` does this); `GET /record/summary?k=<DEMO_KEY>` shows the counts.
+4. When the evaluation is done, delete them: `DELETE /record/all?k=<DEMO_KEY>` on the server,
+   and the local copies in `out/stt_data/recorded`. A volunteer deletes their own with the
+   button on the page.
+
+Clips are kept under `RECORDINGS_DIR` (default `out/stt_data/recorded`) as `<id>.wav`
+(16 kHz mono PCM16) beside `<id>.json`. `scripts/record_check.py` drives the page in headless
+Chrome with a fake mic and checks the clips that land on disk.
