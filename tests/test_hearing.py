@@ -203,6 +203,86 @@ def test_pull_unpacks_the_export(tmp_path):
     assert not (tmp_path / "evil.py").exists() and not (tmp_path.parent / "evil.py").exists()
 
 
+def test_pull_mirrors_the_export(tmp_path, capsys):
+    def export(*ids):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for i in ids:
+                z.writestr(f"recorded/{i}.wav", hearing.wav_bytes(tone()))
+                z.writestr(f"recorded/{i}.json", json.dumps({"id": i, "speaker": "ab12", "prompt_id": "a01",
+                                                             "text": "સાડા ત્રણ લાખ", "recorded_on": DAY}))
+        return buf.getvalue()
+
+    assert stt_data.unpack(export("a01-ab12", "a02-ab12"), tmp_path) == 2
+    assert stt_data.unpack(export("a01-ab12"), tmp_path) == 1  # a02 was deleted on the server
+    assert [c.id for c in hearing.load_clips(tmp_path)] == ["a01-ab12"]
+    assert not (tmp_path / "recorded" / "a02-ab12.json").exists()
+    assert "removed 1 local recordings" in capsys.readouterr().out
+
+
+def test_synthetic_redoes_a_clip_cut_short(monkeypatch, tmp_path):
+    made = []
+
+    async def synthesize_stream(text, voice=None, speed=None):
+        made.append(text)
+        yield tone()
+
+    async def trim(pcm):
+        return pcm
+
+    monkeypatch.setattr(stt_data.gnani, "synthesize_stream", synthesize_stream)
+    monkeypatch.setattr(stt_data, "_trim", trim)
+    first = stt_data.PROMPTS[0]
+    (tmp_path / "synthetic").mkdir()
+    (tmp_path / "synthetic" / f"{first.id}-tarika.wav").write_bytes(b"half")  # no .json: interrupted
+    assert asyncio.run(stt_data.synthetic(["Tarika"], 1, tmp_path)) == 1
+    assert asyncio.run(stt_data.synthetic(["Tarika"], 1, tmp_path)) == 0  # both files now: kept
+    assert len(made) == 1
+
+
+def _transport(monkeypatch, handler):
+    """httpx in stt_data answered by handler(request) -> httpx.Response, no network."""
+    import httpx
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+    monkeypatch.setattr(stt_data.httpx, "Client", lambda **kw: real_client(transport=transport, **kw))
+
+    def get(url, **kw):
+        with real_client(transport=transport, follow_redirects=True) as c:
+            return c.get(url, params=kw.get("params"), headers=kw.get("headers"))
+
+    monkeypatch.setattr(stt_data.httpx, "get", get)
+
+
+def test_fleurs_reports_a_failed_download(monkeypatch, tmp_path):
+    import httpx
+    _transport(monkeypatch, lambda request: httpx.Response(404, text="<html>not found</html>"))
+    with pytest.raises(SystemExit, match="HTTP 404"):
+        stt_data.fleurs("test", 2, tmp_path)
+
+
+def test_indicvoices_pages_and_reports_a_failed_row(monkeypatch, tmp_path, capsys):
+    import httpx
+    asked = []
+
+    def handler(request):
+        if request.url.host == "datasets-server.huggingface.co":
+            offset, length = int(request.url.params["offset"]), int(request.url.params["length"])
+            asked.append((offset, length))
+            rows = [{"row_idx": i, "row": {"audio": [{"src": f"https://cdn.test/{i}.wav"}], "text": "ક"}}
+                    for i in range(offset, min(offset + length, 130))]
+            return httpx.Response(200, json={"rows": rows})
+        if request.url.path == "/7.wav":
+            return httpx.Response(403)
+        return httpx.Response(200, content=hearing.wav_bytes(tone(0.01)))
+
+    _transport(monkeypatch, handler)
+    monkeypatch.setenv("HF_TOKEN", "t")
+    assert stt_data.indicvoices(150, tmp_path) == 129  # 130 rows in the split, one refused
+    assert asked == [(0, 100), (100, 50)]
+    assert "skipped row 7: audio download HTTP 403" in capsys.readouterr().out
+
+
 def test_indicvoices_without_a_token_says_how(monkeypatch, capsys, tmp_path):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     assert stt_data.indicvoices(5, tmp_path) == 0
