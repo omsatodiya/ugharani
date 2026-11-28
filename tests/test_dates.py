@@ -88,3 +88,12 @@ def test_a_festival_on_its_day_must_be_ahead():
     later = date(2027, 11, 15)
     assert dates.spans("દિવાળીએ પેમેન્ટ આપી દેજો.", later) == [(later, dates.OPEN)]
     assert dates.spans("દિવાળી પછી", date(2027, 11, 5)) == [(date(2027, 10, 29), dates.OPEN)]  # (the recent one)
+
+
+def test_month_end_in_hindi_past_a_connector():
+    from datetime import date as d
+    day = d(2026, 11, 28)
+    end = [(day, d(2026, 11, 30))]
+    assert dates.spans("મહીને કે આખિર તક કર દૂંગા", day) == end
+    assert dates.spans("महीने के आखिर तक", day) == end
+    assert dates.spans("મહિનાના અંતે", day) == end

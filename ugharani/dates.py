@@ -31,6 +31,7 @@ DAY_AFTER = {"પરમ", "પરમદિવસે", "પરસોં", "parmdi
 TODAY = {"આજે", "આજ", "today", "aaje"}
 WEEK = ("અઠવાડ", "હફ્ત", "હફત", "week", "athvad", "hafta")
 MONTH = ("મહિન", "મહીન", "month", "mahin")
+MONTH_END = ("અંત", "આખર", "આખિર", "છેલ્લ")  # "મહિનાના અંતે", Hindi "મહીને કે આખિર તક"
 
 AFTER = {"પછી", "પછીથી", "બાદ", "બાદમાં", "after", "pachhi"}      # "દિવાળી પછી": no end
 BEFORE = {"પહેલાં", "પહેલા", "પેલા", "પહેલે", "before"}             # "દિવાળી પહેલાં": by then
@@ -232,7 +233,7 @@ def _relative_span(tok: str, prev: str, nxt: str, today: date) -> Span | None:
         if prev in NEXT:
             first = _next_month(today)
             return (first, _month_end(first))
-        if prev in THIS or nxt.startswith(("અંત", "આખર", "છેલ્લ")) or tok.startswith("મહિનાના"):
+        if prev in THIS or nxt.startswith(MONTH_END) or tok.startswith("મહિનાના"):
             return (today, _month_end(today))  # "આ મહિને", "મહિનાના અંતે"
     return None
 
@@ -263,6 +264,8 @@ def _relative(tokens: list[str], today: date) -> list[Span]:
     for i, tok in enumerate(tokens):
         prev = tokens[i - 1] if i else ""
         nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if nxt in CONNECTORS and i + 2 < len(tokens) and tokens[i + 2].startswith(MONTH_END):
+            nxt = tokens[i + 2]  # "મહીને કે આખિર": the end, past the connector
         # "આ મહિને 10 તારીખે", "આવતા મહિનાની 5 તારીખે": the week or month only places the day
         # (read by _calendar_dates), it is no date of its own
         if tok.startswith(WEEK + MONTH) and nxt[:1].isdigit() and tokens[i + 2:i + 3] and \

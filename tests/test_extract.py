@@ -102,3 +102,12 @@ def test_irregular_gujarati_number_words():
                         "પંચાવન": 55, "નેવ્યાસી": 89, "નવ્વાણું": 99}.items():
         assert NUMBER_WORDS[word] == value, word
     assert parse("રમેશભાઈને અઠ્ઠાવન હજારનો માલ, ત્રીસ દિવસ", today=date(2026, 11, 4)).amount == 58000
+
+
+def test_hundreds_written_as_one_word():
+    from ugharani import guard
+    assert guard._numbers("બાર હજાર પાંચસો રૂપિયાનું બિલ") == {12500}
+    assert guard._numbers("નવ્વાણું હજાર નવસો નવ્વાણું") == {99999}
+    assert guard._numbers("દસ હજાર બસો") == {10200}
+    assert guard._numbers("પાંચ સો પચીસ રૂપિયા") == {525}
+    assert guard._numbers("પચાસ હજાર પાંચ તારીખે") == {50000}  # (a day after it isn't added)

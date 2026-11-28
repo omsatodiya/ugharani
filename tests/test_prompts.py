@@ -9,7 +9,7 @@ from ugharani import dates, guard
 from ugharani.lang.gu_prompts import BY_ID, PROMPTS
 
 DAY = date(2026, 11, 28)
-READER_GAPS = {"a07", "a11", "h02"}  # fixed in step 3.4 ("હજાર પાંચસો", Hindi "મહીને કે આખિર")
+READER_GAPS: set[str] = set()  # (none left; 3.4 fixed "હજાર પાંચસો" and Hindi "મહીને કે આખિર")
 
 
 def test_prompts_are_unique_and_varied():

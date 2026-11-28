@@ -119,10 +119,22 @@ class ParsedEntry:
         return not self.missing
 
 
+HUNDREDS_EXTRA = {"બસો": 200, "દોઢસો": 150, "અઢીસો": 250}
+
+
+def _hundreds(tok: str) -> int | None:
+    """'પાંચસો' (500), 'નવસો', 'બસો': hundreds written as one word."""
+    if tok in HUNDREDS_EXTRA:
+        return HUNDREDS_EXTRA[tok]
+    if tok.endswith("સો") and isinstance(n := NUMBER_WORDS.get(tok[:-2]), int) and 1 <= n <= 9:
+        return n * 100
+    return None
+
+
 def _number(tok: str) -> float | None:
     if tok[0].isdigit():
         return float(tok.replace(",", ""))
-    return NUMBER_WORDS.get(tok)
+    return NUMBER_WORDS.get(tok) or _hundreds(tok)
 
 
 def _magnitude(tok: str) -> int | None:
@@ -188,6 +200,17 @@ def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
             ):
                 chunk = _number(tokens[i])  # 'be lakh chaalis hazaar'
                 i += 1
+            elif used_magnitude and chunk == 0 and (h := _hundreds(tokens[i])) and h < last_mag:
+                total, last_mag = total + h, 100  # 'બાર હજાર પાંચસો'
+                i += 1
+            elif (
+                used_magnitude and chunk == 0 and last_mag == 100 and not tokens[i][0].isdigit()
+                and isinstance(n := NUMBER_WORDS.get(tokens[i]), int) and 1 <= n <= 99
+                and not (i + 1 < len(tokens) and (_duration_unit(tokens[i + 1]) or _magnitude(tokens[i + 1])))
+            ):
+                chunk = n  # 'નવસો નવ્વાણું', 'પાંચ સો પચીસ'
+                i += 1
+                break
             elif (
                 used_magnitude and chunk == 0 and tokens[i][0].isdigit() and 100 <= _number(tokens[i]) < last_mag
                 and not (i + 1 < len(tokens) and _duration_unit(tokens[i + 1]))  # not '2 lakh, 60 divas'
