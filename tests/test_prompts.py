@@ -10,7 +10,6 @@ from ugharani import dates, guard, hearing
 from ugharani.lang.gu_prompts import BY_ID, PROMPTS
 
 DAY = date(2026, 11, 28)
-DIGIT_WORDS = {"u01", "u02", "u03"}  # said as words; the scorer reads only digits yet (being fixed)
 
 
 def test_prompts_are_unique_and_varied():
@@ -18,8 +17,7 @@ def test_prompts_are_unique_and_varied():
     assert {p.kind for p in PROMPTS} == {"amount", "date", "name", "mode", "digits", "hindi", "mixed"}
 
 
-@pytest.mark.parametrize("p", [pytest.param(p, id=p.id, marks=[pytest.mark.xfail(strict=True)]
-                                            if p.id in DIGIT_WORDS else []) for p in PROMPTS])
+@pytest.mark.parametrize("p", PROMPTS, ids=[p.id for p in PROMPTS])
 def test_each_prompt_scores_perfectly_on_its_own_text(p):
     assert set(p.amounts) <= guard._numbers(p.text)
     assert p.dated == bool(dates.spans(p.text, DAY))
