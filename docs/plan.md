@@ -309,7 +309,7 @@ merged to `main` once CI is green. Each step leaves `uv run pytest` green.
 The question: does Prisma, set up as on a call, give our readers the right amount, date, name and
 digits? WER is reported but is not the target; a wrong word that keeps the amount is harmless.
 
-- **Prompts** (`ugharani/lang/gu_prompts.py`, written first): 51 lines a dealer might say. Each
+- **Prompts** (`ugharani/lang/gu_prompts.py`, written first): 50 lines a dealer might say. Each
   one has a kind and the values that must come through: `amounts`, `dated`, `names`, `digits`.
   Every name and number is made up. `tests/test_prompts.py` checks our own readers get each
   value from the prompt's text, so a miss is Gnani's and not ours. Three of our reader's gaps
