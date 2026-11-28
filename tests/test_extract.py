@@ -128,3 +128,10 @@ def test_hundreds_beside_days_and_durations():
     assert guard._numbers("પચાસ હજાર બસો દિવસમાં આપીશ") == {50000, 200}  # (200 days, not ₹50,200)
     assert parse("પચાસ હજાર બસો દિવસમાં આપીશ", TODAY).amount == 50000
     assert guard._numbers("પાંચ સો પંદર તારીખે આપીશ") == {500}  # the 15th, not ₹515
+
+
+def test_hundreds_word_before_a_magnitude_and_may_as_maybe():
+    from ugharani import guard
+    assert guard._numbers("બસો હજાર") == {200000}
+    assert guard._numbers("નવસો હજાર રૂપિયા") == {900000}
+    assert guard._numbers("પચાસ હજાર may be") == {50000}  # ("may" here is "maybe", not a month)

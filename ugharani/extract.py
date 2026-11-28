@@ -200,7 +200,9 @@ def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
             val, i = val + fraction * (whole_mag or 1), i + 1
         is_digit = tokens[i][0].isdigit()
         total, chunk, used_magnitude, last_mag = 0.0, val, False, 0
-        if fraction is None and _hundreds(tokens[start]):  # 'નવસો નવ્વાણું': hundreds as a magnitude
+        if fraction is None and _hundreds(tokens[start]) and not (
+                start + 1 < len(tokens) and _magnitude(tokens[start + 1])):  # ('બસો હજાર' is 2,00,000)
+            # 'નવસો નવ્વાણું': hundreds as a magnitude
             total, chunk, used_magnitude, last_mag = val, 0.0, True, 100
         i += 1
         while i < len(tokens):
