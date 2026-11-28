@@ -182,3 +182,12 @@ measure how well Prisma hears real Gujarati. It is off unless `RECORD_KEY` is se
 Clips are kept under `RECORDINGS_DIR` (default `out/stt_data/recorded`) as `<id>.wav`
 (16 kHz mono PCM16) beside `<id>.json`. `scripts/record_check.py` drives the page in headless
 Chrome with a fake mic and checks the clips that land on disk.
+
+To score them, and the other clip sets (`docs/hearing.md` has the results so far):
+
+```bash
+uv run python scripts/stt_data.py synthetic --voices Tarika,Riyaa   # the prompts in 2 Timbre voices
+uv run python scripts/stt_data.py fleurs --limit 40                 # Google FLEURS gu_in, read speech
+uv run python scripts/stt_data.py pull https://<server> --key <DEMO_KEY>
+uv run python scripts/stt_eval.py --run NAME [--source recorded]    # Prisma live, as on a call
+```
