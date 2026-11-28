@@ -62,6 +62,48 @@ def test_digits_with_spaces_and_gujarati_numerals():
     assert hearing.score(meta("u02"), "ચેક નંબર 3962")["digits_ok"] is False
 
 
+def test_digits_must_be_a_whole_group():
+    # the target is a whole digit run, not a piece of a longer one
+    assert hearing.score(meta("u03"), "છેલ્લા ચાર આંકડા છે 1990.")["digits_ok"] is True
+    assert hearing.score(meta("u03"), "છેલ્લા ચાર આંકડા છે 19901.")["digits_ok"] is False
+    assert hearing.score(meta("u03"), "છેલ્લા ચાર આંકડા છે 11990")["digits_ok"] is False
+    assert hearing._digit_groups("16 અને 6") == ["16", "6"]
+    assert hearing._digit_groups("45, 28 71 છે") == ["452871"]
+
+
+def test_digits_said_as_words():
+    # the prompts' own texts: a digit word counts in a run of two or more, or beside digits
+    assert hearing.score(meta("u01"), "UTR નંબર છે ચાર પાંચ બે આઠ સાત એક.")["digits_ok"] is True
+    assert hearing.score(meta("u02"), "ચેક નંબર શૂન્ય શૂન્ય ત્રણ નવ છ બે.")["digits_ok"] is True
+    assert hearing.score(meta("u03"), "છેલ્લા ચાર આંકડા છે એક નવ નવ શૂન્ય.")["digits_ok"] is True
+    assert hearing.score(meta("u02"), "ચેક નંબર 0039 છે બે")["digits_ok"] is False  # "છે" is not "છ"
+    assert hearing._digit_groups("चार पांच दो आठ सात एक") == ["452871"]  # Hindi, Devanagari
+    assert hearing._digit_groups("zero zero three nine six two") == ["003962"]
+    assert hearing._digit_groups("45 બે 71") == ["45271"]
+    assert hearing._digit_groups("છેલ્લા ચાર આંકડા") == []
+
+
+def test_a_longer_name_that_starts_with_the_name_is_not_it():
+    assert not hearing._name_heard("રમેશ", "રમેશ્વર પટેલ બોલું છું")
+    assert not hearing._name_heard("રમેશ", "Rameshwar બોલું છું")
+    assert not hearing._name_heard("રમેશભાઈ", "રમેશ્વરભાઈ બોલું છું")
+    for heard in ["રમેશ બોલું છું", "રમેશભાઈ", "રમેશ ભાઈ", "રમેશની દુકાન", "રમેશબેન", "Ramesh"]:
+        assert hearing._name_heard("રમેશ", heard), heard
+    assert hearing._name_heard("પોલીપ્લાસ્ટ", "પોલીપ્લાસ્ટમાંથી ફોન")  # two case endings
+    assert hearing._name_heard("ગોંડલ", "ગોંડળથી")  # a similar whole word, with its ending
+
+
+def test_a_clip_without_a_recording_day_uses_the_india_day(monkeypatch):
+    monkeypatch.setenv("UGHARANI_TODAY", DAY)
+    assert hearing.score(meta("d01", recorded_on=""), "પરમ દિવસે")["date_ok"] is True
+    assert hearing._day("") == hearing.clock.today()
+
+
+def test_every_prompt_scores_on_its_own_text():
+    for p in hearing.BY_ID.values():
+        assert hearing.score(meta(p.id), p.text)["failed"] == [], p.id
+
+
 def test_date_same_and_different():
     assert hearing.score(meta("d01"), "પરમ દિવસે પેમેન્ટ થઈ જશે.")["date_ok"] is True
     s = hearing.score(meta("d01"), "કાલે પેમેન્ટ થઈ જશે.")
@@ -328,3 +370,24 @@ def test_live_headers_with_substitutions(monkeypatch):
     assert headers["substitution_map"].isascii()  # (headers are ASCII)
     with pytest.raises(gnani.GnaniError):
         gnani.live_headers(None, rules * 11)
+
+
+@pytest.mark.parametrize("bad", [{"patterns": ["x"]}, [{"patterns": "x", "replacement": "y"}],
+                                 [{"patterns": [], "replacement": "y"}], [{"patterns": ["x"]}],
+                                 [{"patterns": ["x"], "replacement": 1}], ["x"]])
+def test_bad_substitution_maps_are_refused(bad):
+    with pytest.raises(gnani.GnaniError):
+        gnani.check_substitutions(bad)
+
+
+def test_a_bad_map_is_refused_before_it_costs_a_call(monkeypatch):
+    monkeypatch.setenv("GNANI_API_KEY", "k")
+    monkeypatch.setattr(gnani, "_calls", {})
+
+    async def go():
+        async with gnani.live_stt(None, [{"patterns": ["x"], "replacement": "y"}] * 11):
+            pass
+
+    with pytest.raises(gnani.GnaniError, match="at most"):
+        asyncio.run(go())
+    assert sum(gnani._calls.values()) == 0

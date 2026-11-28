@@ -233,6 +233,22 @@ def stt_languages() -> str:
 MAX_SUBSTITUTIONS = 10  # Prisma's limit per session; a bad map closes with 1008 "Invalid x-substitution-map"
 
 
+def check_substitutions(substitutions) -> None:
+    """Raise GnaniError unless this is a map Prisma takes: a list of at most MAX_SUBSTITUTIONS
+    rules, each {"patterns": [non-empty strings], "replacement": a string}."""
+    if not isinstance(substitutions, list):
+        raise GnaniError("substitutions must be a list of rules")
+    if len(substitutions) > MAX_SUBSTITUTIONS:
+        raise GnaniError(f"at most {MAX_SUBSTITUTIONS} substitution rules per session")
+    for i, rule in enumerate(substitutions, 1):
+        patterns = rule.get("patterns") if isinstance(rule, dict) else None
+        if not (isinstance(patterns, list) and patterns
+                and all(isinstance(p, str) and p.strip() for p in patterns)):
+            raise GnaniError(f"substitution rule {i}: patterns must be a list of non-empty strings")
+        if not isinstance(rule.get("replacement"), str):
+            raise GnaniError(f"substitution rule {i}: replacement must be a string")
+
+
 def live_headers(keyterms: list[str] | None = None, substitutions: list[dict] | None = None) -> dict[str, str]:
     s = get_settings()
     headers = {
@@ -252,8 +268,7 @@ def live_headers(keyterms: list[str] | None = None, substitutions: list[dict] | 
         headers["keyterms"] = json.dumps(keyterms[:200])
     if substitutions:
         # [{"patterns": ["..."], "replacement": "..."}]: applied after ITN, whole words, any case
-        if len(substitutions) > MAX_SUBSTITUTIONS:
-            raise GnaniError(f"at most {MAX_SUBSTITUTIONS} substitution rules per session")
+        check_substitutions(substitutions)
         headers["enable_substitution"] = "true"
         headers["substitution_map"] = json.dumps(substitutions)
     return headers
@@ -264,10 +279,11 @@ async def live_stt(keyterms: list[str] | None = None,
                    substitutions: list[dict] | None = None) -> AsyncIterator[LiveSTT]:
     """Open wss://.../stt/v3/stream for one call."""
     s = get_settings()
+    headers = live_headers(keyterms, substitutions)  # (a bad map is refused before it costs a call)
     _spend()
     url = s.gnani_base_url.replace("https://", "wss://").replace("http://", "ws://") + "/stt/v3/stream"
     try:
-        ws = await websockets.connect(url, additional_headers=live_headers(keyterms, substitutions), open_timeout=10,
+        ws = await websockets.connect(url, additional_headers=headers, open_timeout=10,
                                       max_size=2**20)
     except (websockets.InvalidStatus, websockets.InvalidHandshake, OSError, TimeoutError) as e:
         raise GnaniError(f"live STT connect failed: {e}") from None
