@@ -97,6 +97,7 @@ def test_month_end_in_hindi_past_a_connector():
     assert dates.spans("મહીને કે આખિર તક કર દૂંગા", day) == end
     assert dates.spans("महीने के आखिर तक", day) == end
     assert dates.spans("મહિનાના અંતે", day) == end
+    assert dates.spans("महीने के akhir तक कर दूंगा।", day) == end  # (Prisma wrote "akhir" in Latin)
 
 
 def test_dates_as_prisma_writes_them():
