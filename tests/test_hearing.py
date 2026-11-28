@@ -248,6 +248,8 @@ def fake_prisma(monkeypatch, tmp_path):
         yield FakeSTT(heard, len(tone(0.5)))
 
     monkeypatch.setattr(gnani, "live_stt", live_stt)
+    monkeypatch.setenv("LEDGER_DB", str(tmp_path / "no-ledger.db"))  # (the default business name)
+    monkeypatch.setenv("GNANI_DAILY_LIMIT", "150")  # (a run raises it; restored after the test)
     return opened, heard
 
 
@@ -344,6 +346,113 @@ def test_max_sessions_refuses_before_opening_any(fake_prisma, tmp_path, capsys):
     assert code == 2 and opened == []
     out = capsys.readouterr().out
     assert "3 live Prisma sessions" in out and "refused" in out
+
+
+def _clips(tmp_path, n=1):
+    for k in range(n):
+        hearing.write_clip(tmp_path, hearing.Clip(id=f"d01-{k}", source="synthetic", speaker="x", text="પરમ દિવસે",
+                                                  recorded_on=DAY, prompt_id="d01"), tone())
+    return hearing.load_clips(tmp_path)
+
+
+def _fake_hear(monkeypatch, answer):
+    """hear_live replaced by answer(clip_index, try_number) -> dict, or raising."""
+    tries = []
+
+    async def hear_live(pcm, terms, substitutions=None, speed=1.0, quiet=None):
+        tries.append(pcm)
+        return answer(len(tries))
+
+    monkeypatch.setattr(stt_eval, "hear_live", hear_live)
+    monkeypatch.setattr(stt_eval, "RETRY_PAUSE", 0)
+    return tries
+
+
+def _got(heard, errors=()):
+    return {"heard": heard, "detected_language_code": "gu-IN", "errors": list(errors)}
+
+
+def test_any_failure_stays_with_its_clip(monkeypatch, tmp_path):
+    def answer(n):
+        if n <= 2:
+            raise ValueError("odd payload")  # (not a network error: still only this clip's)
+        return _got("પરમ દિવસે")
+
+    _fake_hear(monkeypatch, answer)
+    first, second = asyncio.run(stt_eval.evaluate(_clips(tmp_path, 2), None, concurrency=1))
+    assert first["scores"] is None and "ValueError: odd payload" in first["error"]
+    assert second["scores"]["date_ok"] is True
+
+
+def test_ctrl_c_still_stops_the_run(monkeypatch, tmp_path):
+    def answer(n):
+        raise KeyboardInterrupt
+
+    _fake_hear(monkeypatch, answer)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(stt_eval.evaluate(_clips(tmp_path), None))
+
+
+def test_a_last_attempt_that_failed_is_not_scored(monkeypatch, tmp_path):
+    def answer(n):
+        if n == 1:
+            return _got("")
+        raise gnani.GnaniError("live STT closed mid-clip")
+
+    _fake_hear(monkeypatch, answer)
+    [r] = asyncio.run(stt_eval.evaluate(_clips(tmp_path), None))
+    assert r["scores"] is None and "mid-clip" in r["error"]
+
+
+def test_only_prisma_errors_is_not_run(monkeypatch, tmp_path):
+    tries = _fake_hear(monkeypatch, lambda n: _got("", ["audio format not supported"]))
+    [r] = asyncio.run(stt_eval.evaluate(_clips(tmp_path), None))
+    assert len(tries) == 2 and r["scores"] is None
+    assert r["stt_errors"] == ["audio format not supported"]
+    md = hearing.report([r])
+    assert "## Not run (1)" in md and "audio format not supported" in md
+
+
+def test_the_session_budget_counts_retries(monkeypatch, tmp_path):
+    tries = _fake_hear(monkeypatch, lambda n: _got(""))  # every session hears nothing: each wants a retry
+    results = asyncio.run(stt_eval.evaluate(_clips(tmp_path, 3), None, concurrency=3, max_sessions=4))
+    assert len(tries) == 4
+    assert [r.get("error") for r in results].count(stt_eval.BUDGET_USED) == 2
+    assert all(r["scores"] is None for r in results if r.get("error"))
+
+
+def test_the_run_states_the_worst_case(fake_prisma, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("LEDGER_DB", str(tmp_path / "none.db"))
+    opened, _ = fake_prisma
+    _clips(tmp_path / "data", 2)
+    stt_eval.main(["--data", str(tmp_path / "data"), "--out", str(tmp_path / "out"), "--max-sessions", "1"])
+    out = capsys.readouterr().out
+    assert "2 clips: 2 live Prisma sessions, at worst 4 with retries" in out and opened == []
+
+
+@pytest.mark.parametrize("body", ["{not json", '{"patterns": ["x"], "replacement": "y"}',
+                                  '[{"patterns": ["x"]}]', json.dumps([{"patterns": ["x"], "replacement": "y"}] * 11)])
+def test_a_bad_substitutions_file_stops_before_any_session(fake_prisma, tmp_path, body):
+    opened, _ = fake_prisma
+    _clips(tmp_path / "data")
+    (tmp_path / "subs.json").write_text(body, encoding="utf-8")
+    with pytest.raises(SystemExit) as e:
+        stt_eval.main(["--data", str(tmp_path / "data"), "--out", str(tmp_path / "out"),
+                       "--substitutions", str(tmp_path / "subs.json")])
+    assert e.value.code == 2 and opened == []
+
+
+def test_call_keyterms_use_the_owners_business_name(tmp_path, monkeypatch, capsys):
+    from ugharani import db, followup
+    monkeypatch.setenv("LEDGER_DB", str(tmp_path / "missing.db"))
+    assert stt_eval.keyterms("call")[0] == followup.DEFAULTS["business_name_spoken"]
+    assert "default" in capsys.readouterr().out
+    monkeypatch.setenv("LEDGER_DB", str(tmp_path / "ledger.db"))
+    conn = db.connect()
+    followup.update_settings(conn, {"business_name_spoken": "શ્રીજી ટ્રેડર્સ"})
+    conn.close()
+    assert stt_eval.keyterms("call")[0] == "શ્રીજી ટ્રેડર્સ"
+    assert "owner's" in capsys.readouterr().out
 
 
 def test_keyterms_options(tmp_path):

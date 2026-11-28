@@ -24,8 +24,11 @@ uv run python scripts/stt_eval.py --run NAME [--source recorded] [--keyterms cal
                                   [--language indic-auto] [--substitutions FILE] [--rest]
 ```
 
-A dropped connection, or a session that hears nothing at all, is tried once more; a run states
-how many sessions it will open and refuses above `--max-sessions` (default 200).
+A dropped connection, or a session that hears nothing at all, is tried once more. A run states
+its clips and the worst case (clips × 2 sessions with retries), and never opens more than
+`--max-sessions` (default 200) in all, retries included: a retry past that is not made and its clip
+is reported not run ("session budget used"). Any failure stays with its clip; a clip whose last
+attempt failed, or got only Prisma errors, is listed under "Not run", not scored as a miss.
 
 ## Results
 

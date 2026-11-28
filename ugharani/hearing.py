@@ -394,7 +394,8 @@ def report(results: list[dict], title: str = "Prisma hearing") -> str:
                      f"{_md('; '.join(r['scores']['failed']))} |")
     errors = [r for r in results if not r.get("scores")]
     if errors:
-        lines += ["", f"## Not run ({len(errors)})", "", "| id | error |", "|---|---|"]
+        lines += ["", f"## Not run ({len(errors)})", "", "| id | error | Prisma's errors |", "|---|---|---|"]
         for r in errors:
-            lines.append(f"| {r['meta'].get('source')}/{r['meta'].get('id')} | {_md(r.get('error'))} |")
+            lines.append(f"| {r['meta'].get('source')}/{r['meta'].get('id')} | {_md(r.get('error'))} | "
+                         f"{_md('; '.join(r.get('stt_errors') or [])) or '-'} |")
     return "\n".join(lines) + "\n"
