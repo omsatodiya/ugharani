@@ -21,6 +21,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import websockets
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -46,6 +48,9 @@ def keyterms(option: str) -> list[str] | None:
     if option == "none":
         return None
     return [t.strip() for t in Path(option).read_text(encoding="utf-8").splitlines() if t.strip()]
+
+
+ATTEMPTS, RETRY_PAUSE = 2, 3.0
 
 
 async def hear_live(pcm: bytes, terms: list[str] | None, substitutions: list[dict] | None = None,
@@ -82,6 +87,8 @@ async def hear_live(pcm: bytes, terms: list[str] | None, substitutions: list[dic
                     try:
                         event = nxt.result()
                     except StopAsyncIteration:
+                        if not feeder.done():  # (closed while the clip was still being sent)
+                            raise gnani.GnaniError("live STT closed mid-clip") from None
                         break  # Gnani closed the stream
                     nxt = None
                     if event.get("type") == "transcript" and (event.get("text") or "").strip():
@@ -118,12 +125,18 @@ async def evaluate(clips: list[hearing.Clip], terms: list[str] | None, substitut
         result = {"meta": clip.meta(), "heard": "", "scores": None, "detected_language_code": None}
         async with gate:
             started = time.monotonic()
-            try:
-                got = await (hear_rest(clip, terms) if rest
-                             else hear_live(clip.pcm(), terms, substitutions, speed, quiet))
-            except (gnani.GnaniError, OSError) as e:
-                result["error"] = str(e)
-            else:
+            got = None
+            for attempt in range(ATTEMPTS):  # (a dropped connection is retried, not scored)
+                try:
+                    got = await (hear_rest(clip, terms) if rest
+                                 else hear_live(clip.pcm(), terms, substitutions, speed, quiet))
+                    break
+                except (gnani.GnaniError, OSError, websockets.WebSocketException) as e:
+                    result["error"] = f"{type(e).__name__}: {e}"
+                    if attempt + 1 < ATTEMPTS:
+                        await asyncio.sleep(RETRY_PAUSE)
+            if got is not None:
+                result.pop("error", None)
                 result.update(heard=got["heard"], detected_language_code=got["detected_language_code"],
                               scores=hearing.score(clip, got["heard"]))
                 if got["errors"]:
