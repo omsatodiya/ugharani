@@ -166,6 +166,14 @@ def _duration_unit(tok: str) -> int | None:
     return next((days for stem, days in DURATION_STEMS.items() if tok.startswith(stem)), None)
 
 
+def _itn_magnitude(value: float) -> int:
+    """The lakh or thousand a round ITN number counts in: 2,00,000 -> 1,00,000; 7,000 -> 1,000."""
+    for mag in (10_000_000, 100_000, 1_000):
+        if value >= mag and value % mag == 0 and value // mag < 100:
+            return mag
+    return 0
+
+
 def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
     """Find numbers like '2,40,000', '2.4 lakh', 'be lakh chaalis hazaar'.
 
@@ -185,7 +193,10 @@ def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
                 continue
         start = i
         if fraction is not None and not _magnitude(tokens[i + 1]):  # 'સાડા ત્રણ' = 3.5
-            val, i = val + fraction, i + 1
+            whole_mag = _itn_magnitude(val) if tokens[i + 1][0].isdigit() and not (
+                i + 2 < len(tokens) and _magnitude(tokens[i + 2])) else 0
+            # Prisma's ITN: 'પોણા બે લાખ' -> 'પોણા 2,00,000' (the fraction is of the lakh)
+            val, i = val + fraction * (whole_mag or 1), i + 1
         is_digit = tokens[i][0].isdigit()
         total, chunk, used_magnitude, last_mag = 0.0, val, False, 0
         i += 1

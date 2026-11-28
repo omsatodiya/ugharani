@@ -111,3 +111,12 @@ def test_hundreds_written_as_one_word():
     assert guard._numbers("દસ હજાર બસો") == {10200}
     assert guard._numbers("પાંચ સો પચીસ રૂપિયા") == {525}
     assert guard._numbers("પચાસ હજાર પાંચ તારીખે") == {50000}  # (a day after it isn't added)
+
+
+def test_a_fraction_before_prismas_round_number_is_of_the_lakh():
+    from ugharani import guard
+    assert guard._numbers("પોણા 2,00,000 આ અઠવાડિયે") == {175000}  # as Prisma wrote "પોણા બે લાખ"
+    assert guard._numbers("સાડા 3,00,000 બાકી") == {350000}
+    assert guard._numbers("સવા 1,00,000") == {125000}
+    assert guard._numbers("સાડા 7,000") == {7500}
+    assert guard._numbers("સાડા 12,500") == {12500}  # (not round: the fraction isn't of it)
