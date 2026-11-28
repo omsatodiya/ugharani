@@ -1,0 +1,296 @@
+"""Phase 3's scorer (ugharani/hearing.py), the eval's session loop with a fake Prisma, and the clip
+format. No network."""
+
+import asyncio
+import importlib.util
+import io
+import json
+import struct
+import zipfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+
+from ugharani import gnani, hearing
+
+
+def _script(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent.parent / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+stt_eval = _script("stt_eval")
+stt_data = _script("stt_data")
+
+DAY = "2026-11-28"  # a Saturday
+
+
+def meta(prompt_id, **kw):
+    return {"id": prompt_id, "source": "recorded", "speaker": "s1", "prompt_id": prompt_id,
+            "recorded_on": DAY, **kw}
+
+
+# ---------- score ----------
+
+def test_amount_right_and_wrong():
+    assert hearing.score(meta("a01"), "3,50,000 બાકી છે, ખબર છે.")["amounts_ok"] is True
+    wrong = hearing.score(meta("a01"), "3,05,000 બાકી છે, ખબર છે.")
+    assert wrong["amounts_ok"] is False
+    assert "amount 350,000" in wrong["failed"][0]
+
+
+def test_rtgs_in_gujarati_script_counts():
+    s = hearing.score(meta("a06"), "75,000 કાલે આરટીજીએસ કરું છું.")
+    assert s["amounts_ok"] and s["date_ok"] and s["names_ok"]
+    assert hearing.score(meta("a06"), "75,000 કાલે આર ટી જી એસ કરું છું.")["names_ok"] is True
+    assert hearing.score(meta("a06"), "75,000 કાલે કરું છું.")["names_ok"] is False
+
+
+def test_gujarati_names_through_the_matcher():
+    # a vowel slip and a different case ending still count; another name does not
+    s = hearing.score(meta("n01"), "હું રમેશભાઇ પટેલ બોલું છું, પટેલ ટ્રેડર્સ, ગોંડળથી.")
+    assert s["names_ok"] is True
+    assert hearing.score(meta("n06"), "જામનગરની દુકાનમાં માલ પહોંચ્યો નથી.")["names_ok"] is False
+
+
+def test_digits_with_spaces_and_gujarati_numerals():
+    assert hearing.score(meta("u01"), "UTR નંબર છે 45 28 71.")["digits_ok"] is True
+    assert hearing.score(meta("u01"), "યુટીઆર નંબર છે ૪૫૨૮૭૧")["digits_ok"] is True
+    assert hearing.score(meta("u02"), "ચેક નંબર 3962")["digits_ok"] is False
+
+
+def test_date_same_and_different():
+    assert hearing.score(meta("d01"), "પરમ દિવસે પેમેન્ટ થઈ જશે.")["date_ok"] is True
+    s = hearing.score(meta("d01"), "કાલે પેમેન્ટ થઈ જશે.")
+    assert s["date_ok"] is False and s["failed"][0].startswith("date 2026-11-30")
+    # the day depends on when it was recorded
+    assert hearing.score(meta("d01"), "પરમ દિવસે")["date_ok"] is True
+    assert hearing.score(meta("a01"), "3,50,000")["date_ok"] is None  # not a dated prompt
+
+
+def test_hindi_prompt_in_devanagari():
+    s = hearing.score(meta("h03"), "दो लाख का चेक कल जमा हो जाएगा।")
+    assert s["date_ok"] is True
+    s = hearing.score(meta("h03"), "2,00,000 કા ચેક કલ જમા હો જાએગા.")
+    assert s["amounts_ok"] is True and s["date_ok"] is True
+
+
+def test_fleurs_gets_only_wer_and_cer():
+    clip = {"id": "x", "source": "fleurs", "speaker": "fleurs-male", "text": "હોંગકોંગના શ્રેષ્ઠ દૃશ્યો, ટાપુ."}
+    s = hearing.score(clip, "હોંગકોંગના શ્રેષ્ઠ દૃશ્ય ટાપુ")
+    assert [s[k] for k in ("amounts_ok", "date_ok", "names_ok", "digits_ok")] == [None] * 4
+    assert s["wer"] == pytest.approx(0.25)
+    assert 0 < s["cer"] < 0.1
+    assert hearing.score(clip, "હોંગકોંગના શ્રેષ્ઠ દૃશ્યો ટાપુ।")["wer"] == 0
+
+
+def test_normalize():
+    assert hearing.normalize("₹50,000 બાકી છે। ઑક્ટોબર, ૧૨") == "50000 બાકી છે ઓક્ટોબર 12"
+
+
+# ---------- report ----------
+
+def test_report_lists_the_misses():
+    results = [
+        {"meta": meta("a01", text="સાડા ત્રણ લાખ બાકી છે, ખબર છે."), "heard": "3,05,000 બાકી છે",
+         "scores": hearing.score(meta("a01"), "3,05,000 બાકી છે")},
+        {"meta": meta("d01", text="પરમ દિવસે પેમેન્ટ થઈ જશે.", region="Kutch"), "heard": "પરમ દિવસે પેમેન્ટ",
+         "scores": hearing.score(meta("d01"), "પરમ દિવસે પેમેન્ટ")},
+        {"meta": meta("u01", text="..."), "heard": "", "scores": None, "error": "live STT refused"},
+    ]
+    md = hearing.report(results)
+    assert "| amounts | 0/1 (0%) |" in md and "| dates | 1/1 (100%) |" in md
+    assert "## Misses (1)" in md and "recorded/a01" in md and "3,05,000 બાકી છે" in md
+    assert "amount 350,000" in md
+    assert "| Kutch |" in md and "| amount |" in md
+    assert "live STT refused" in md
+
+
+# ---------- the clip format ----------
+
+def tone(seconds=0.2):
+    return struct.pack(f"<{int(16000 * seconds)}h", *([3000, -3000] * int(8000 * seconds)))
+
+
+def test_clip_round_trip(tmp_path):
+    clip = hearing.Clip(id="a01-tarika", source="synthetic", speaker="Tarika", text="સાડા ત્રણ લાખ",
+                        recorded_on=DAY, prompt_id="a01")
+    hearing.write_clip(tmp_path, clip, tone())
+    (tmp_path / "synthetic" / "orphan.json").write_text("{}")  # no WAV: skipped
+    [back] = hearing.load_clips(tmp_path)
+    assert back.meta() == clip.meta() and back.pcm() == tone()
+    assert json.loads((tmp_path / "synthetic" / "a01-tarika.json").read_text(encoding="utf-8")).keys() == \
+        {"id", "source", "speaker", "text", "lang", "recorded_on", "prompt_id"}
+    assert hearing.load_clips(tmp_path, ["fleurs"]) == []
+
+
+def test_float_wav_at_another_rate_becomes_16k_pcm16():
+    n = 4800  # 0.1 s at 48 kHz
+    body = struct.pack(f"<{n}f", *([0.5, -0.5] * (n // 2)))
+    fmt = struct.pack("<HHIIHH", 3, 1, 48000, 48000 * 4, 4, 32)
+    wav = (b"RIFF" + struct.pack("<I", 4 + 24 + 8 + len(body)) + b"WAVE" + b"fmt " + struct.pack("<I", 16) + fmt
+           + b"data" + struct.pack("<I", len(body)) + body)
+    pcm, rate = hearing.to_pcm16(wav)
+    assert rate == 48000 and struct.unpack("<2h", pcm[:4]) == (16383, -16383)
+    assert len(hearing.resample(pcm, rate)) == 1600 * 2
+
+
+def test_fleurs_tsv_and_clip(tmp_path):
+    tsv = "2003\t123.wav\tહોંગકોંગના, દૃશ્યો.\tહોંગકોંગના દૃશ્યો\tહ ો |\t3200\tFEMALE\n"
+    rows = stt_data.fleurs_rows(tsv)
+    clip = stt_data.fleurs_clip("123.wav", rows["123.wav"], hearing.wav_bytes(tone()), tmp_path)
+    [back] = hearing.load_clips(tmp_path, ["fleurs"])
+    assert (back.id, back.speaker, back.text, back.prompt_id) == ("123", "fleurs-female", "હોંગકોંગના, દૃશ્યો.", None)
+    assert clip.wav == back.wav
+
+
+def test_pull_unpacks_the_export(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("recorded/a01-ab12.wav", hearing.wav_bytes(tone()))
+        z.writestr("recorded/a01-ab12.json", json.dumps({"id": "a01-ab12", "speaker": "ab12", "prompt_id": "a01",
+                                                         "text": "સાડા ત્રણ લાખ", "recorded_on": DAY}))
+        z.writestr("../evil.py", "x")
+    assert stt_data.unpack(buf.getvalue(), tmp_path) == 1
+    [clip] = hearing.load_clips(tmp_path)
+    assert (clip.source, clip.prompt_id) == ("recorded", "a01")
+    assert not (tmp_path / "evil.py").exists() and not (tmp_path.parent / "evil.py").exists()
+
+
+def test_indicvoices_without_a_token_says_how(monkeypatch, capsys, tmp_path):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    assert stt_data.indicvoices(5, tmp_path) == 0
+    assert "HF_TOKEN" in capsys.readouterr().out
+
+
+# ---------- the eval's session loop, with a fake Prisma ----------
+
+class FakeSTT:
+    """Hears the clip's words once it has been sent all of them, after a short delay; then an
+    empty transcript for the trailing silence, as Prisma sends."""
+
+    def __init__(self, words, audio_bytes):
+        self.words, self.audio_bytes = words, audio_bytes
+        self.queue = asyncio.Queue()
+        self.sent = 0
+        self.bad = 0
+        self.said = False
+
+    async def send(self, pcm):
+        self.bad += len(pcm) != gnani.FRAME_BYTES
+        self.sent += len(pcm)
+        if not self.said and self.sent >= self.audio_bytes:
+            self.said = True
+            await self.queue.put({"type": "speech_start"})
+            for part in self.words:
+                await self.queue.put({"type": "transcript", "text": part, "detected_language_code": "gu-IN"})
+            await self.queue.put({"type": "transcript", "text": ""})
+
+    async def events(self):
+        while True:
+            yield await self.queue.get()
+
+
+@pytest.fixture
+def fake_prisma(monkeypatch, tmp_path):
+    opened = []
+    heard = []  # what the fake hears, once the clip's audio is in
+
+    @asynccontextmanager
+    async def live_stt(keyterms=None, substitutions=None):
+        opened.append({"keyterms": keyterms, "substitutions": substitutions})
+        yield FakeSTT(heard, len(tone(0.5)))
+
+    monkeypatch.setattr(gnani, "live_stt", live_stt)
+    return opened, heard
+
+
+def test_eval_streams_a_clip_and_scores_it(fake_prisma, tmp_path, monkeypatch):
+    opened, heard = fake_prisma
+    clip = hearing.Clip(id="a06-x", source="synthetic", speaker="x", text="પંચોતેર હજાર કાલે RTGS કરું છું.",
+                        recorded_on=DAY, prompt_id="a06")
+    hearing.write_clip(tmp_path / "data", clip, tone(0.5))
+    heard += ["75,000 કાલે", "આરટીજીએસ કરું છું."]
+    monkeypatch.setattr(stt_eval, "QUIET", 0.05)
+    monkeypatch.setenv("GNANI_DAILY_LIMIT", "150")  # (the run raises it; restored after the test)
+    code = stt_eval.main(["--data", str(tmp_path / "data"), "--out", str(tmp_path / "out"), "--speed", "200",
+                          "--run", "t"])
+    assert code == 0
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    [r] = data["results"]
+    assert r["heard"] == "75,000 કાલે આરટીજીએસ કરું છું."
+    assert r["detected_language_code"] == "gu-IN"
+    assert r["scores"]["amounts_ok"] and r["scores"]["date_ok"] and r["scores"]["names_ok"]
+    assert opened[0]["keyterms"][0] == "જીનિયસ પોલીપ્લાસ્ટ" and "RTGS" in opened[0]["keyterms"]
+    assert "રમેશભાઈ" not in opened[0]["keyterms"]  # never the prompts' own names
+    assert "# Prisma hearing: t" in (tmp_path / "out" / "t.md").read_text(encoding="utf-8")
+
+
+def test_hear_live_paces_frames_and_waits_for_quiet(monkeypatch):
+    sessions = []
+
+    @asynccontextmanager
+    async def live_stt(keyterms=None, substitutions=None):
+        stt = FakeSTT(["પરમ દિવસે"], 3200)
+        sessions.append(stt)
+        yield stt
+
+    monkeypatch.setattr(gnani, "live_stt", live_stt)
+    pcm = tone(0.1) + b"\x01"  # not a whole number of frames
+    got = asyncio.run(stt_eval.hear_live(pcm, None, speed=100, quiet=0.05))
+    assert got["heard"] == "પરમ દિવસે"
+    assert sessions[0].bad == 0  # every frame is 1024 bytes
+    assert sessions[0].sent >= len(pcm) + int(stt_eval.SILENCE_AFTER * 32000) - gnani.FRAME_BYTES
+
+
+def test_eval_keeps_a_failed_session(monkeypatch, tmp_path):
+    @asynccontextmanager
+    async def live_stt(keyterms=None, substitutions=None):
+        raise gnani.GnaniError("live STT refused: bad key")
+        yield
+
+    monkeypatch.setattr(gnani, "live_stt", live_stt)
+    clip = hearing.Clip(id="d01-x", source="synthetic", speaker="x", text="પરમ દિવસે", recorded_on=DAY,
+                        prompt_id="d01")
+    hearing.write_clip(tmp_path, clip, tone())
+    [r] = asyncio.run(stt_eval.evaluate(hearing.load_clips(tmp_path), None, speed=100, quiet=0.05))
+    assert r["scores"] is None and "bad key" in r["error"]
+
+
+def test_max_sessions_refuses_before_opening_any(fake_prisma, tmp_path, capsys):
+    opened, _ = fake_prisma
+    for n in range(3):
+        hearing.write_clip(tmp_path, hearing.Clip(id=f"c{n}", source="fleurs", speaker="x", text="ક"), tone())
+    code = stt_eval.main(["--data", str(tmp_path), "--out", str(tmp_path / "out"), "--max-sessions", "2"])
+    assert code == 2 and opened == []
+    out = capsys.readouterr().out
+    assert "3 live Prisma sessions" in out and "refused" in out
+
+
+def test_keyterms_options(tmp_path):
+    assert stt_eval.keyterms("none") is None
+    (tmp_path / "terms.txt").write_text("RTGS\n\nગોંડલ\n", encoding="utf-8")
+    assert stt_eval.keyterms(str(tmp_path / "terms.txt")) == ["RTGS", "ગોંડલ"]
+
+
+# ---------- substitutions on the live headers ----------
+
+def test_live_headers_unchanged_without_substitutions(monkeypatch):
+    monkeypatch.setenv("GNANI_API_KEY", "k")
+    plain = gnani.live_headers(["RTGS"])
+    assert gnani.live_headers(["RTGS"], None) == plain
+    assert "enable_substitution" not in plain and "substitution_map" not in plain
+
+
+def test_live_headers_with_substitutions(monkeypatch):
+    monkeypatch.setenv("GNANI_API_KEY", "k")
+    rules = [{"patterns": ["આરટીજીએસ"], "replacement": "RTGS"}]
+    headers = gnani.live_headers(None, rules)
+    assert headers["enable_substitution"] == "true"
+    assert json.loads(headers["substitution_map"]) == rules
+    assert headers["substitution_map"].isascii()  # (headers are ASCII)
+    with pytest.raises(gnani.GnaniError):
+        gnani.live_headers(None, rules * 11)
