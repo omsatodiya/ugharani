@@ -367,7 +367,7 @@ digits? WER is reported but is not the target; a wrong word that keeps the amoun
   accuracy target is agreed once the first numbers exist; the plan's proposal is 95% on amounts
   and dates.
 - **Done (Nov 28)**: built, measured on 140 clips (synthetic and FLEURS) and checked end to end;
-  results and what was fixed in `docs/hearing.md`. Amounts 36/36, dates 38/40, names 36/36 after
+  results and what was fixed in `docs/hearing.md`. Amounts 36/36, dates 39/40, names 36/36 after
   seven fixes to our own readers; keyterms kept (names and WER a little better; dates within
   run-to-run variation), payment words added to calls; `indic-auto`
   and a substitution map not needed. Waiting on: volunteers' recordings, then the target.

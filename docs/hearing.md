@@ -38,11 +38,12 @@ attempt failed, or got only Prisma errors, is listed under "Not run", not scored
 | Run | Amounts | Dates | Names | Digits | WER (synthetic / FLEURS) |
 |---|---|---|---|---|---|
 | baseline: readers as they were, keyterms = call | 30/34 | 28/36 | 27/32 | 2/2 | 0.32 / 0.47 |
-| readers fixed (below) | **36/36** | **38/40** | **36/36** | **5/6** | 0.25 / 0.21 |
+| readers fixed (below) | **36/36** | **39/40** | **36/36** | **5/6** | 0.25 / 0.21 |
 | readers fixed, no keyterms (synthetic) | 36/36 | 40/40 | 35/36 | 5/6 | 0.28 / - |
 | readers fixed, `indic-auto` (synthetic) | 36/36 | 39/40 | 36/36 | 5/6 | 0.26 / - |
 
-The baseline also lost 20 clips to dropped connections and a session cap that counted retries,
+The fixed runs are scored with the final readers and scorer (re-scored from the saved
+transcripts after the review fixes, no new sessions). The baseline also lost 20 clips to dropped connections and a session cap that counted retries,
 and 19 more came back empty (sessions that went quiet while the network was failing; the same
 clips were heard in every later run). Those are now retried; the later runs heard every clip. Its FLEURS WER is from the 22 of 40 clips that came back.
 
@@ -69,10 +70,10 @@ What Prisma itself got wrong, in the 300 prompt clips scored after the fixes (3 
 ### Keyterms and language
 
 - **Keyterms**: with the call's terms (business name and payment words) names were 36/36 and
-  WER 0.25; without, 35/36 (the business name came back in Latin) and 0.28. Dates were 38/40
-  with them and 40/40 without, but the two date misses were "akhir" in Latin (a reader gap, fixed
-  since) and "કલ" heard as "કર", which also happened under `indic-auto` and not in every run:
-  within run-to-run variation on 100 clips, not an effect of the keyterms. A small gain on names
+  WER 0.25; without, 35/36 (the business name came back in Latin) and 0.28. Dates were 39/40
+  with them and 40/40 without; the one miss is "કલ" heard as "કર", which also happened under
+  `indic-auto` and not in every run: run-to-run variation on 100 clips, not an effect of the
+  keyterms. A small gain on names
   and WER, then, so calls now send the payment words too (`gu.PAYMENT_TERMS`), as measured. To be
   re-checked on the volunteers' recordings.
 - **`indic-auto`**: the same accuracy as `gu-IN`, and it called only 1 of 10 Hindi clips Hindi
