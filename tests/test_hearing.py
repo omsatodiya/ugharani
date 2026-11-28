@@ -89,6 +89,7 @@ def test_fleurs_gets_only_wer_and_cer():
 
 def test_normalize():
     assert hearing.normalize("₹50,000 બાકી છે। ઑક્ટોબર, ૧૨") == "50000 બાકી છે ઓક્ટોબર 12"
+    assert hearing.normalize("એટલે ​​કે, (શ્વાસ)") == "એટલે કે શ્વાસ"  # FLEURS' zero-width spaces
 
 
 # ---------- report ----------

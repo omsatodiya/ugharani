@@ -180,8 +180,9 @@ def normalize(text: str) -> str:
     text = unicodedata.normalize("NFC", text).translate(dates.DEVANAGARI).translate(GUJARATI_DIGITS)
     text = text.lower().replace("ઑ", "ઓ").replace("ૉ", "ો")
     text = re.sub(r"(?<=\d)[,.](?=\d)", "", text)
-    # (not re's \W: Gujarati vowel signs are marks, not word characters)
-    text = "".join(" " if unicodedata.category(c)[0] in "PS" else c for c in text)
+    # (not re's \W: Gujarati vowel signs are marks, not word characters; FLEURS has zero-width spaces)
+    text = "".join(" " if unicodedata.category(c)[0] in "PS" else c for c in text
+                   if unicodedata.category(c) != "Cf")
     return " ".join(text.split())
 
 
