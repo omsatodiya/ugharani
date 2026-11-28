@@ -3,6 +3,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date
@@ -10,12 +11,13 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-from ugharani import agent, clock, db, followup, gnani, guard, live, llm, reminders, speech
+from ugharani import agent, clock, db, followup, gnani, guard, live, llm, recordings, reminders, speech
 from ugharani.extract import ParsedEntry, merge, missing_fields, parse
+from ugharani.lang import gu_prompts
 from ugharani.seed import seed
 
 log = logging.getLogger("uvicorn.error")
@@ -546,6 +548,76 @@ def audio(key: str) -> FileResponse:
     if not re.fullmatch(r"[0-9a-f]{16}", key) or not path.exists():
         raise HTTPException(status_code=404, detail="no such clip")
     return FileResponse(path, media_type="audio/wav")
+
+
+# ---------- the recording page (Phase 3): volunteers read the prompts ----------
+# Off unless RECORD_KEY is set. Volunteers get /record.html?k=<RECORD_KEY>: it lists the prompts,
+# saves clips and deletes its own speaker's clips, nothing else. The summary, the export and
+# delete-all need the owner's DEMO_KEY.
+
+def check_record_key(k: str | None) -> None:
+    secret = os.getenv("RECORD_KEY", "")
+    if not secret:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not k or not secrets.compare_digest(k, secret):
+        raise HTTPException(status_code=403, detail="link not valid")
+
+
+def check_record_owner(k: str | None) -> None:
+    if not os.getenv("RECORD_KEY", ""):
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not is_owner(k):
+        raise HTTPException(status_code=403, detail="owner only")
+
+
+@app.get("/record/prompts")
+def record_prompts(k: str | None = None) -> list[dict]:
+    check_record_key(k)
+    return [{"id": p.id, "text": p.text, "kind": p.kind, "lang": p.lang} for p in gu_prompts.PROMPTS]
+
+
+@app.post("/record/clips")
+async def record_clip(audio: UploadFile, k: str | None = Form(None), speaker: str = Form(""),
+                      prompt_id: str = Form(""), consent: str = Form(""),
+                      region: str | None = Form(None)) -> dict:
+    check_record_key(k)
+    if consent != "1":
+        raise HTTPException(status_code=400, detail="consent is required")
+    data = await audio.read(recordings.MAX_BYTES + 1)
+    try:
+        meta = recordings.save(data, speaker, prompt_id, region)
+    except recordings.RecordingError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"id": meta["id"]}
+
+
+@app.delete("/record/clips")
+def delete_my_clips(speaker: str, k: str | None = None) -> dict:
+    check_record_key(k)
+    try:
+        return {"deleted": recordings.delete_speaker(speaker)}
+    except recordings.RecordingError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/record/summary")
+def record_summary(k: str | None = None) -> dict:
+    check_record_owner(k)
+    return recordings.summary()
+
+
+@app.get("/record/export")
+def record_export(k: str | None = None) -> Response:
+    check_record_owner(k)
+    name = f"recordings-{clock.real_today().isoformat()}.zip"
+    return Response(recordings.export_zip(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.delete("/record/all")
+def record_delete_all(k: str | None = None) -> dict:
+    check_record_owner(k)
+    return {"deleted": recordings.delete_all()}
 
 
 # The PWA. Mounted last so the API routes above match first.

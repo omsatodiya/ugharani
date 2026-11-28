@@ -1,0 +1,307 @@
+// The recording page: volunteers read the Phase 3 prompts, one at a time, and each reading is
+// uploaded as a 16 kHz mono PCM16 WAV (the phone page's mic path, mic-worklet.js).
+// Open as /record.html?k=<RECORD_KEY>. Nothing is recorded, and the mic is not opened, before
+// the volunteer agrees on the consent screen.
+
+const $ = (id) => document.getElementById(id);
+const KEY = new URLSearchParams(location.search).get("k") || "";
+const RATE = 16000;
+const MAX_SECONDS = 19.5; // the server takes up to 20 s
+const MIN_SECONDS = 0.4;
+const KINDS = {
+  amount: "રકમ · Amount", date: "તારીખ · Date", name: "નામ · Name", mode: "ચુકવણી · Payment",
+  digits: "આંકડા · Digits", hindi: "હિન્દી · Hindi", mixed: "મિશ્ર · Mixed",
+};
+
+// ---------- what this browser remembers: a random speaker id, the region, what it saved ----------
+const store = {
+  get(name, fallback) {
+    try { const v = localStorage.getItem(`ugharani.record.${name}`); return v === null ? fallback : JSON.parse(v); }
+    catch { return fallback; }
+  },
+  set(name, value) {
+    try { localStorage.setItem(`ugharani.record.${name}`, JSON.stringify(value)); } catch { /* private mode */ }
+  },
+};
+
+function speakerId() {
+  let id = store.get("speaker", null);
+  if (!/^[a-z0-9-]{6,40}$/.test(id || "")) {
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
+    id = "v-" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    store.set("speaker", id);
+  }
+  return id;
+}
+
+const speaker = speakerId();
+let saved = new Set(store.get(`saved.${speaker}`, []));
+const keepSaved = () => store.set(`saved.${speaker}`, [...saved]);
+
+let prompts = [];
+let at = 0;       // the prompt on screen
+let take = null;  // {blob, url, seconds}: the reading not saved yet
+let rec = null;   // {stream, src, node, chunks, samples, timer}
+let ctx = null;   // AudioContext, made on the first tap of the record button
+let busy = false; // uploading
+let player = null;
+
+const SCREENS = ["loading", "invalid", "consent", "record", "done"];
+function screen(name) {
+  for (const s of SCREENS) $(s).hidden = s !== name;
+  $("danger").hidden = name === "loading" || name === "invalid";
+  window.scrollTo(0, 0);
+}
+
+function status(el, text, kind = "") {
+  el.textContent = text;
+  el.className = `status ${kind}`;
+}
+
+// ---------- start: check the link, then the consent screen ----------
+async function start() {
+  if (!KEY) return screen("invalid");
+  try {
+    const r = await fetch(`/record/prompts?k=${encodeURIComponent(KEY)}`);
+    if (!r.ok) return screen("invalid");
+    prompts = await r.json();
+  } catch {
+    return screen("invalid");
+  }
+  saved = new Set([...saved].filter((id) => prompts.some((p) => p.id === id)));
+  document.querySelectorAll("[data-count]").forEach((el) => { el.textContent = prompts.length; });
+  $("region").value = store.get("region", "");
+  if (saved.size) {
+    $("resume-note").hidden = false;
+    $("resume-note").innerHTML = `તમે પહેલાં ${saved.size} લાઇનો સાચવી છે; ત્યાંથી આગળ વધશો.` +
+      `<small>You saved ${saved.size} lines before; you'll continue from there.</small>`;
+  }
+  screen("consent");
+}
+
+$("agree").onclick = () => {
+  store.set("region", $("region").value);
+  const next = firstUnsaved(0);
+  if (next < 0) return finish();
+  show(next);
+  screen("record");
+};
+
+function firstUnsaved(from) {
+  for (let i = from; i < prompts.length; i++) if (!saved.has(prompts[i].id)) return i;
+  return -1;
+}
+
+// ---------- one prompt at a time ----------
+function show(i) {
+  at = i;
+  dropTake();
+  const p = prompts[i];
+  $("prompt-text").textContent = p.text;
+  $("prompt-tag").textContent = (KINDS[p.kind] || p.kind) + (saved.has(p.id) ? " · ✓ સાચવેલી · saved" : "");
+  const hindi = p.lang === "hi";
+  $("hint").classList.toggle("hi", hindi);
+  $("hint").innerHTML = hindi
+    ? "આ લાઇન હિન્દીમાં છે, હિન્દીની જેમ બોલો <small>This line is Hindi: read it as Hindi</small>"
+    : "આ લાઇન સામાન્ય રીતે, ફોન પર બોલતા હો તેમ વાંચો <small>Read it as you would on a phone call</small>";
+  $("progress").textContent = `${i + 1} / ${prompts.length}`;
+  $("saved-count").innerHTML = `${saved.size} સાચવી <small>saved</small>`;
+  $("meter-fill").style.width = `${(100 * saved.size) / prompts.length}%`;
+  $("prev").disabled = i === 0;
+  status($("status"), "");
+  idleLabel();
+}
+
+function idleLabel() {
+  $("rec-label").innerHTML = "રેકોર્ડ કરવા ટૅપ કરો <small>Tap to record</small>";
+}
+
+function advance() {
+  if (at + 1 >= prompts.length) return finish();
+  show(at + 1);
+}
+
+function finish() {
+  dropTake();
+  const left = prompts.length - saved.size;
+  $("done-text").innerHTML = left
+    ? `${saved.size} / ${prompts.length} લાઇનો સાચવી. ${left} છોડેલી છે, ઇચ્છો તો હમણાં કે પછી વાંચી શકો.` +
+      `<small>${saved.size} of ${prompts.length} lines saved; ${left} skipped. You can read them now or later.</small>`
+    : `બધી ${prompts.length} લાઇનો સાચવી. તમારી મદદ બદલ આભાર!` +
+      `<small>All ${prompts.length} lines saved. Thank you for your help!</small>`;
+  $("again").hidden = !left;
+  screen("done");
+}
+
+$("again").onclick = () => { show(firstUnsaved(0)); screen("record"); };
+$("skip").onclick = () => { if (!rec && !busy) advance(); };
+$("prev").onclick = () => { if (!rec && !busy && at > 0) show(at - 1); };
+
+// ---------- recording: mic -> mic-worklet (16 kHz PCM16 frames) -> a WAV ----------
+$("rec").onclick = () => (rec ? stopRec() : startRec());
+$("redo").onclick = () => { dropTake(); startRec(); };
+
+async function startRec() {
+  if (busy) return;
+  dropTake();
+  status($("status"), "");
+  $("rec").disabled = true;
+  try {
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+    if (!ctx.audioWorklet) throw new Error("no AudioWorklet in this browser");
+    await ctx.audioWorklet.addModule("/mic-worklet.js");
+    const src = ctx.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(ctx, "mic-capture");
+    const sink = ctx.createGain(); sink.gain.value = 0; // keeps the worklet running, silently
+    src.connect(node).connect(sink).connect(ctx.destination);
+    rec = { stream, src, node, sink, chunks: [], samples: 0, timer: null };
+    node.port.onmessage = (e) => {
+      if (!rec) return;
+      const frame = new Int16Array(e.data);
+      rec.chunks.push(frame);
+      rec.samples += frame.length;
+      const s = rec.samples / RATE;
+      $("rec-label").innerHTML = `બોલો… 0:${String(Math.floor(s)).padStart(2, "0")}<small>Recording · tap to stop</small>`;
+      if (s >= MAX_SECONDS) stopRec();
+    };
+    $("rec").classList.add("on");
+    $("rec").setAttribute("aria-label", "Stop");
+    $("rec-label").innerHTML = "બોલો… <small>Recording · tap to stop</small>";
+    setNav(false);
+  } catch (e) {
+    console.warn(e);
+    status($("status"), "માઇક ચાલુ ન થયું. બ્રાઉઝરમાં માઇકની પરવાનગી આપો. · Could not open the mic; allow it in the browser.", "bad");
+  } finally {
+    $("rec").disabled = false;
+  }
+}
+
+function stopRec() {
+  if (!rec) return;
+  const { stream, src, node, sink, chunks, samples } = rec;
+  rec = null;
+  node.port.onmessage = null;
+  src.disconnect(); node.disconnect(); sink.disconnect();
+  stream.getTracks().forEach((t) => t.stop()); // the mic is closed between readings
+  $("rec").classList.remove("on");
+  $("rec").setAttribute("aria-label", "Record");
+  setNav(true);
+  const seconds = samples / RATE;
+  if (seconds < MIN_SECONDS) {
+    idleLabel();
+    return status($("status"), "ખૂબ ટૂંકું. ફરી ટૅપ કરી આખી લાઇન બોલો. · Too short; tap and read the whole line.", "bad");
+  }
+  const pcm = new Int16Array(samples);
+  let o = 0;
+  for (const c of chunks) { pcm.set(c, o); o += c.length; }
+  const blob = wavBlob(pcm);
+  take = { blob, url: URL.createObjectURL(blob), seconds };
+  $("take").hidden = false;
+  $("rec").hidden = true;
+  $("rec-label").innerHTML = `રેકોર્ડ થયું · ${seconds.toFixed(1)} સેકન્ડ<small>Recorded: play it back, then save or re-record</small>`;
+}
+
+function setNav(on) {
+  $("skip").disabled = !on;
+  $("prev").disabled = !on || at === 0;
+}
+
+function wavBlob(pcm) {
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const v = new DataView(buf);
+  const text = (pos, s) => { for (let i = 0; i < s.length; i++) v.setUint8(pos + i, s.charCodeAt(i)); };
+  text(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); text(8, "WAVE");
+  text(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  text(36, "data"); v.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+function dropTake() {
+  stopPlayer();
+  if (take) URL.revokeObjectURL(take.url);
+  take = null;
+  $("take").hidden = true;
+  $("rec").hidden = false;
+}
+
+// ---------- play back, save ----------
+$("play").onclick = () => {
+  if (!take) return;
+  if (player) return stopPlayer();
+  player = new Audio(take.url);
+  player.onended = stopPlayer;
+  $("play").classList.add("playing");
+  player.play().catch(stopPlayer);
+};
+
+function stopPlayer() {
+  if (player) { player.pause(); player = null; }
+  $("play").classList.remove("playing");
+}
+
+$("save").onclick = async () => {
+  if (!take || busy) return;
+  busy = true;
+  stopPlayer();
+  for (const id of ["save", "redo", "play"]) $(id).disabled = true;
+  status($("status"), "સાચવી રહ્યા છીએ… · Saving…");
+  const form = new FormData();
+  form.append("k", KEY);
+  form.append("speaker", speaker);
+  form.append("prompt_id", prompts[at].id);
+  form.append("consent", "1");
+  form.append("region", store.get("region", ""));
+  form.append("audio", take.blob, "clip.wav");
+  try {
+    const r = await fetch("/record/clips", { method: "POST", body: form });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : `error ${r.status}`);
+    saved.add(prompts[at].id);
+    keepSaved();
+    busy = false;
+    advance();
+    if (!$("record").hidden) status($("status"), "✓ સાચવ્યું · Saved", "good");
+  } catch (e) {
+    status($("status"), `સાચવી ન શકાયું, ફરી પ્રયત્ન કરો. · Could not save: ${e.message}`, "bad");
+  } finally {
+    busy = false;
+    for (const id of ["save", "redo", "play"]) $(id).disabled = false;
+  }
+};
+
+// ---------- delete my recordings (an in-page confirm, never a browser dialog) ----------
+$("delete").onclick = () => {
+  $("confirm").hidden = false;
+  $("delete").hidden = true;
+  status($("delete-status"), "");
+};
+$("confirm-no").onclick = () => { $("confirm").hidden = true; $("delete").hidden = false; };
+$("confirm-yes").onclick = async () => {
+  $("confirm-yes").disabled = true;
+  try {
+    const r = await fetch(`/record/clips?k=${encodeURIComponent(KEY)}&speaker=${encodeURIComponent(speaker)}`,
+                          { method: "DELETE" });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : `error ${r.status}`);
+    saved = new Set();
+    keepSaved();
+    $("resume-note").hidden = true;
+    status($("delete-status"), `${body.deleted} રેકોર્ડિંગ ડિલીટ થયા. · ${body.deleted} recordings deleted.`, "good");
+    if (!$("record").hidden) show(at);
+    else if (!$("done").hidden) finish();
+  } catch (e) {
+    status($("delete-status"), `ડિલીટ ન થયું, ફરી પ્રયત્ન કરો. · Could not delete: ${e.message}`, "bad");
+  } finally {
+    $("confirm-yes").disabled = false;
+    $("confirm").hidden = true;
+    $("delete").hidden = false;
+  }
+};
+
+start();
