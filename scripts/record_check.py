@@ -66,6 +66,7 @@ async def main() -> int:
         "--autoplay-policy=no-user-gesture-required", "--no-first-run", "about:blank",
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
+        tabs = []
         async with httpx.AsyncClient() as http:
             for _ in range(50):
                 try:
@@ -73,7 +74,10 @@ async def main() -> int:
                     break
                 except httpx.HTTPError:
                     await asyncio.sleep(0.2)
-            target = next(t for t in tabs if t["type"] == "page")
+        target = next((t for t in tabs if t["type"] == "page"), None)
+        if target is None:
+            print(f"Chrome did not open its debugging port {PORT} (is another Chrome using it?)")
+            return 2
         async with websockets.connect(target["webSocketDebuggerUrl"], max_size=2**26) as ws:
             page = Page(ws)
             await page.call("Page.enable")
@@ -98,6 +102,31 @@ async def main() -> int:
             await page.wait_for("!document.getElementById('record').hidden")
             await shot(page, "prompt")
 
+            # mic setup that is slow, then fails: buttons wait for it, and the mic is let go after
+            await page.js("""(() => {
+              const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+              window.__realGUM = real; window.__realNode = window.AudioWorkletNode;
+              navigator.mediaDevices.getUserMedia = async (c) => {
+                const s = await real(c); window.__stream = s;
+                await new Promise((r) => setTimeout(r, 800)); return s;
+              };
+              window.AudioWorkletNode = function () { throw new Error("test: worklet failed"); };
+            })()""")
+            await page.js("document.getElementById('rec').click()")
+            await asyncio.sleep(0.3)
+            pending = await page.js("['skip','rec','delete'].map(id => document.getElementById(id).disabled)")
+            if pending != [True, True, True]:
+                problems.append(f"skip / record / delete not blocked while the mic starts: {pending}")
+            await page.wait_for("document.getElementById('status').className.includes('bad')")
+            after = await page.js("({live: window.__stream.getTracks().map(t => t.readyState), "
+                                  "skip: document.getElementById('skip').disabled, "
+                                  "rec: document.getElementById('rec').disabled})")
+            print("failed mic setup:", after)
+            if after != {"live": ["ended"], "skip": False, "rec": False}:
+                problems.append(f"after a failed mic setup: {after}")
+            await page.js("navigator.mediaDevices.getUserMedia = window.__realGUM; "
+                          "window.AudioWorkletNode = window.__realNode")
+
             texts = []
             for n in range(2):
                 texts.append(await record_one(page, 1.5 + n))
@@ -113,6 +142,10 @@ async def main() -> int:
             saved = await page.js("JSON.parse(localStorage.getItem('ugharani.record.saved.' + "
                                   "JSON.parse(localStorage.getItem('ugharani.record.speaker'))))")
             print(f"speaker {speaker}, saved in the browser: {saved}")
+            if not isinstance(speaker, str) or len(speaker) < 24:
+                problems.append(f"speaker id is not a long random one: {speaker!r}")
+            elif speaker in await page.js("document.body.innerText"):
+                problems.append("the speaker id is shown on the page")
 
             metas = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(FOLDER.glob("*.json"))]
             mine = [m for m in metas if m["speaker"] == speaker]
@@ -131,7 +164,15 @@ async def main() -> int:
                 if m["text"] not in texts or m["region"] != "saurashtra" or m["source"] != "recorded":
                     problems.append(f"{m['id']}.json is wrong: {m}")
             async with httpx.AsyncClient(base_url=SERVER) as http:
-                print("owner summary:", (await http.get("/record/summary", params={"k": OWNER})).json())
+                r = await http.get("/record/summary", params={"k": OWNER})
+                mine_on_server = (await http.get("/record/mine", params={"k": KEY, "speaker": speaker})).json()
+            print("owner summary:", r.status_code, r.text)
+            if r.status_code != 200:
+                problems.append(f"owner summary answered {r.status_code}")
+            elif r.json()["speakers"].get(speaker, 0) < 2 or r.json()["clips"] < 2:
+                problems.append(f"owner summary does not count this run's 2 clips: {r.json()}")
+            if sorted(mine_on_server.get("prompt_ids", [])) != sorted(saved or []):
+                problems.append(f"/record/mine {mine_on_server} differs from the browser's {saved}")
 
             await page.js("document.getElementById('delete').click()")
             await page.wait_for("!document.getElementById('confirm').hidden")
@@ -144,6 +185,17 @@ async def main() -> int:
             if left:
                 problems.append(f"{len(left)} clips left after delete")
             await shot(page, "deleted")
+
+            # a browser that still remembers clips the server no longer has (an owner delete-all)
+            await page.js(f"localStorage.setItem('ugharani.record.saved.{speaker}', '{json.dumps(saved)}')")
+            await page.call("Page.navigate", url=f"{SERVER}/record.html?k={KEY}")
+            await page.wait_for("!document.getElementById('consent').hidden")
+            if await page.js("document.getElementById('resume-note').hidden") is not True:
+                problems.append("after the server lost the clips, the page still says some are saved")
+            else:
+                print("stale browser list: reconciled with /record/mine, nothing shown as saved")
+            await page.js("document.getElementById('agree').click()")
+            await page.wait_for("!document.getElementById('record').hidden")
 
             for _ in range(60):  # skip to the end: the done screen
                 if await page.js("!document.getElementById('done').hidden"):

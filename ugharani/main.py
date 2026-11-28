@@ -553,19 +553,35 @@ def audio(key: str) -> FileResponse:
 # ---------- the recording page (Phase 3): volunteers read the prompts ----------
 # Off unless RECORD_KEY is set. Volunteers get /record.html?k=<RECORD_KEY>: it lists the prompts,
 # saves clips and deletes its own speaker's clips, nothing else. The summary, the export and
-# delete-all need the owner's DEMO_KEY.
+# delete-all need the owner's DEMO_KEY. A RECORD_KEY equal to the DEMO_KEY would hand volunteers
+# the owner's key, so then every /record route is off (503) until one of them is changed.
 
-def check_record_key(k: str | None) -> None:
+_warned_record_key = False
+
+
+def record_key() -> str:
+    """RECORD_KEY, or 404 if it is unset, or 503 if it is the same as DEMO_KEY."""
+    global _warned_record_key
     secret = os.getenv("RECORD_KEY", "")
     if not secret:
         raise HTTPException(status_code=404, detail="Not Found")
-    if not k or not secrets.compare_digest(k, secret):
+    if secret == os.getenv("DEMO_KEY", ""):
+        if not _warned_record_key:
+            log.warning("RECORD_KEY is the same as DEMO_KEY: the recording page is off until they differ")
+            _warned_record_key = True
+        raise HTTPException(status_code=503, detail="recording is not set up correctly")
+    return secret
+
+
+def check_record_key(k: str | None) -> None:
+    secret = record_key()
+    # compare_digest on str refuses non-ASCII (a TypeError, so a 500): compare the UTF-8 bytes
+    if not k or not secrets.compare_digest(k.encode("utf-8"), secret.encode("utf-8")):
         raise HTTPException(status_code=403, detail="link not valid")
 
 
 def check_record_owner(k: str | None) -> None:
-    if not os.getenv("RECORD_KEY", ""):
-        raise HTTPException(status_code=404, detail="Not Found")
+    record_key()
     if not is_owner(k):
         raise HTTPException(status_code=403, detail="owner only")
 
@@ -586,9 +602,21 @@ async def record_clip(audio: UploadFile, k: str | None = Form(None), speaker: st
     data = await audio.read(recordings.MAX_BYTES + 1)
     try:
         meta = recordings.save(data, speaker, prompt_id, region)
+    except recordings.QuotaError as e:
+        raise HTTPException(status_code=429, detail=str(e))
     except recordings.RecordingError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"id": meta["id"]}
+
+
+@app.get("/record/mine")
+def my_prompts(speaker: str = "", k: str | None = None) -> dict:
+    """The prompt ids this speaker has saved on the server; the page trusts this over its storage."""
+    check_record_key(k)
+    try:
+        return {"prompt_ids": recordings.speaker_prompts(speaker)}
+    except recordings.RecordingError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.delete("/record/clips")

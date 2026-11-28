@@ -26,12 +26,22 @@ RATE = 16000
 MIN_SECONDS, MAX_SECONDS = 0.3, 20.0
 MAX_BYTES = 1_000_000  # 20 s of 16 kHz PCM16 is 640 kB
 REGIONS = ("saurashtra", "ahmedabad", "north", "south", "kutch")
-SPEAKER = re.compile(r"[a-z0-9-]{6,40}")
+# The speaker id is a bearer secret: the browser makes it with crypto and keeps it, like a password,
+# and it is all that proves "this is my clip" for upload and delete. So it must be long and random.
+SPEAKER = re.compile(r"[a-z0-9-]{20,64}")
 CLIP_ID = re.compile(r"[0-9a-f]{16}")
+# Quotas, so one link can't fill the free disk; they also bound the owner's in-memory export zip.
+MAX_CLIPS_PER_SPEAKER = 200
+MAX_CLIPS = 3000
+MAX_TOTAL_BYTES = 300_000_000
 
 
 class RecordingError(ValueError):
     """A clip or field the server won't keep; the message says why (shown to the volunteer)."""
+
+
+class QuotaError(RecordingError):
+    """The speaker or the folder already holds as many clips as the server keeps."""
 
 
 def root() -> Path:
@@ -88,14 +98,32 @@ def save(audio: bytes, speaker: str, prompt_id: str, region: str | None = None) 
     if region is not None and region not in REGIONS:
         raise RecordingError("unknown region")
     wav_seconds(audio)
+    _check_quota(speaker)
     meta = {"id": secrets.token_hex(8), "source": "recorded", "speaker": speaker,
             "prompt_id": prompt.id, "text": prompt.text, "lang": prompt.lang,
             "recorded_on": clock.real_today().isoformat(), "region": region}
     folder = root()
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"{meta['id']}.wav").write_bytes(audio)
-    (folder / f"{meta['id']}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        (folder / f"{meta['id']}.wav").write_bytes(audio)
+        (folder / f"{meta['id']}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1),
+                                                   encoding="utf-8")
+    except BaseException:
+        _remove(meta["id"])  # never a .wav without its .json (or the reverse)
+        raise
     return meta
+
+
+def _check_quota(speaker: str) -> None:
+    saved = clips()
+    if len(saved) >= MAX_CLIPS:
+        raise QuotaError(f"the server already holds {MAX_CLIPS} recordings, the most it keeps")
+    if sum(c.get("speaker") == speaker for c in saved) >= MAX_CLIPS_PER_SPEAKER:
+        raise QuotaError(f"you have already saved {MAX_CLIPS_PER_SPEAKER} recordings, the most per person")
+    folder = root()
+    used = sum(p.stat().st_size for p in folder.iterdir() if p.is_file()) if folder.is_dir() else 0
+    if used >= MAX_TOTAL_BYTES:
+        raise QuotaError(f"the recordings folder is full ({MAX_TOTAL_BYTES // 1_000_000} MB)")
 
 
 def clips() -> list[dict]:
@@ -118,20 +146,46 @@ def _remove(clip_id: str) -> None:
         (root() / f"{clip_id}{suffix}").unlink(missing_ok=True)
 
 
+def _speaker_files(speaker: str) -> list[tuple[str, dict]]:
+    """(clip id, metadata) of every JSON of one speaker, with or without its .wav."""
+    folder = root()
+    found = []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        if not CLIP_ID.fullmatch(path.stem):
+            continue
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get("speaker") == speaker:
+            found.append((path.stem, meta))
+    return found
+
+
+def speaker_prompts(speaker: str) -> list[str]:
+    """The prompt ids one speaker has saved on the server (so the page can tell what is left)."""
+    check_speaker(speaker)
+    return sorted({c["prompt_id"] for c in clips()
+                   if c.get("speaker") == speaker and isinstance(c.get("prompt_id"), str)})
+
+
 def delete_speaker(speaker: str) -> int:
     """Delete every clip of one speaker (a volunteer's own); returns how many."""
     check_speaker(speaker)
-    gone = [c["id"] for c in clips() if c.get("speaker") == speaker]
+    gone = [clip_id for clip_id, _ in _speaker_files(speaker)]
     for clip_id in gone:
         _remove(clip_id)
     return len(gone)
 
 
 def delete_all() -> int:
-    gone = [c["id"] for c in clips()]
-    for clip_id in gone:
-        _remove(clip_id)
-    return len(gone)
+    """Delete every clip, and any .wav or .json in the folder without its pair; returns the clips."""
+    count = len(clips())
+    folder = root()
+    for path in list(folder.iterdir()) if folder.is_dir() else []:
+        if path.suffix in (".wav", ".json") and path.is_file():
+            path.unlink(missing_ok=True)
+    return count
 
 
 def summary() -> dict:

@@ -24,11 +24,16 @@ const store = {
   },
 };
 
+// The speaker id works like a password kept in this browser: it is all that proves "this is my
+// clip" when saving and deleting, so it is long and random (crypto) and never shown on the page.
 function speakerId() {
   let id = store.get("speaker", null);
-  if (!/^[a-z0-9-]{6,40}$/.test(id || "")) {
-    const bytes = crypto.getRandomValues(new Uint8Array(8));
-    id = "v-" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  if (!/^[a-z0-9-]{24,64}$/.test(id || "")) {
+    if (crypto.randomUUID) id = crypto.randomUUID(); // 36 characters
+    else {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
     store.set("speaker", id);
   }
   return id;
@@ -43,8 +48,22 @@ let at = 0;       // the prompt on screen
 let take = null;  // {blob, url, seconds}: the reading not saved yet
 let rec = null;   // {stream, src, node, chunks, samples, timer}
 let ctx = null;   // AudioContext, made on the first tap of the record button
-let busy = false; // uploading
+let starting = false; // the mic and the worklet are being set up
+let busy = false;     // uploading
+let deleting = false; // deleting this speaker's clips
+let deletes = 0;      // counts deletes started, so a save that lands after one is ignored
 let player = null;
+
+// One place decides which buttons work, from what is going on.
+function lock() {
+  const pending = starting || busy || deleting;
+  $("skip").disabled = pending || !!rec;
+  $("prev").disabled = pending || !!rec || at === 0;
+  for (const id of ["save", "redo", "play"]) $(id).disabled = pending;
+  $("rec").disabled = pending;
+  $("delete").disabled = starting || busy;
+  $("confirm-yes").disabled = pending;
+}
 
 const SCREENS = ["loading", "invalid", "consent", "record", "done"];
 function screen(name) {
@@ -68,7 +87,13 @@ async function start() {
   } catch {
     return screen("invalid");
   }
+  // The server's list wins: after the owner's delete-all, or a wiped disk, nothing shows as saved.
+  try {
+    const r = await fetch(`/record/mine?k=${encodeURIComponent(KEY)}&speaker=${encodeURIComponent(speaker)}`);
+    if (r.ok) saved = new Set((await r.json()).prompt_ids);
+  } catch { /* offline: keep what this browser remembers */ }
   saved = new Set([...saved].filter((id) => prompts.some((p) => p.id === id)));
+  keepSaved();
   document.querySelectorAll("[data-count]").forEach((el) => { el.textContent = prompts.length; });
   $("region").value = store.get("region", "");
   if (saved.size) {
@@ -107,7 +132,7 @@ function show(i) {
   $("progress").textContent = `${i + 1} / ${prompts.length}`;
   $("saved-count").innerHTML = `${saved.size} સાચવી <small>saved</small>`;
   $("meter-fill").style.width = `${(100 * saved.size) / prompts.length}%`;
-  $("prev").disabled = i === 0;
+  lock();
   status($("status"), "");
   idleLabel();
 }
@@ -134,29 +159,32 @@ function finish() {
 }
 
 $("again").onclick = () => { show(firstUnsaved(0)); screen("record"); };
-$("skip").onclick = () => { if (!rec && !busy) advance(); };
-$("prev").onclick = () => { if (!rec && !busy && at > 0) show(at - 1); };
+const idle = () => !rec && !starting && !busy && !deleting;
+$("skip").onclick = () => { if (idle()) advance(); };
+$("prev").onclick = () => { if (idle() && at > 0) show(at - 1); };
 
 // ---------- recording: mic -> mic-worklet (16 kHz PCM16 frames) -> a WAV ----------
-$("rec").onclick = () => (rec ? stopRec() : startRec());
-$("redo").onclick = () => { dropTake(); startRec(); };
+$("rec").onclick = () => { if (starting) return; return rec ? stopRec() : startRec(); };
+$("redo").onclick = () => { if (idle()) { dropTake(); startRec(); } };
 
 async function startRec() {
-  if (busy) return;
+  if (!idle()) return;
+  starting = true;
+  lock();
   dropTake();
   status($("status"), "");
-  $("rec").disabled = true;
+  let stream = null, src = null, node = null, sink = null;
   try {
     ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
     await ctx.resume();
-    const stream = await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
     if (!ctx.audioWorklet) throw new Error("no AudioWorklet in this browser");
     await ctx.audioWorklet.addModule("/mic-worklet.js");
-    const src = ctx.createMediaStreamSource(stream);
-    const node = new AudioWorkletNode(ctx, "mic-capture");
-    const sink = ctx.createGain(); sink.gain.value = 0; // keeps the worklet running, silently
+    src = ctx.createMediaStreamSource(stream);
+    node = new AudioWorkletNode(ctx, "mic-capture");
+    sink = ctx.createGain(); sink.gain.value = 0; // keeps the worklet running, silently
     src.connect(node).connect(sink).connect(ctx.destination);
     rec = { stream, src, node, sink, chunks: [], samples: 0, timer: null };
     node.port.onmessage = (e) => {
@@ -171,12 +199,18 @@ async function startRec() {
     $("rec").classList.add("on");
     $("rec").setAttribute("aria-label", "Stop");
     $("rec-label").innerHTML = "બોલો… <small>Recording · tap to stop</small>";
-    setNav(false);
   } catch (e) {
     console.warn(e);
+    // let go of whatever was set up: the mic light goes off, and the next tap starts clean
+    for (const n of [src, node, sink]) { try { n?.disconnect(); } catch { /* not connected */ } }
+    if (node) node.port.onmessage = null;
+    stream?.getTracks().forEach((t) => t.stop());
+    if (ctx) { ctx.close().catch(() => {}); ctx = null; }
+    rec = null;
     status($("status"), "માઇક ચાલુ ન થયું. બ્રાઉઝરમાં માઇકની પરવાનગી આપો. · Could not open the mic; allow it in the browser.", "bad");
   } finally {
-    $("rec").disabled = false;
+    starting = false;
+    lock();
   }
 }
 
@@ -189,7 +223,7 @@ function stopRec() {
   stream.getTracks().forEach((t) => t.stop()); // the mic is closed between readings
   $("rec").classList.remove("on");
   $("rec").setAttribute("aria-label", "Record");
-  setNav(true);
+  lock();
   const seconds = samples / RATE;
   if (seconds < MIN_SECONDS) {
     idleLabel();
@@ -203,11 +237,6 @@ function stopRec() {
   $("take").hidden = false;
   $("rec").hidden = true;
   $("rec-label").innerHTML = `રેકોર્ડ થયું · ${seconds.toFixed(1)} સેકન્ડ<small>Recorded: play it back, then save or re-record</small>`;
-}
-
-function setNav(on) {
-  $("skip").disabled = !on;
-  $("prev").disabled = !on || at === 0;
 }
 
 function wavBlob(pcm) {
@@ -246,10 +275,11 @@ function stopPlayer() {
 }
 
 $("save").onclick = async () => {
-  if (!take || busy) return;
+  if (!take || !idle()) return;
   busy = true;
+  const since = deletes;
   stopPlayer();
-  for (const id of ["save", "redo", "play"]) $(id).disabled = true;
+  lock();
   status($("status"), "સાચવી રહ્યા છીએ… · Saving…");
   const form = new FormData();
   form.append("k", KEY);
@@ -262,6 +292,7 @@ $("save").onclick = async () => {
     const r = await fetch("/record/clips", { method: "POST", body: form });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : `error ${r.status}`);
+    if (since !== deletes) return; // a delete started meanwhile: don't count this one as saved
     saved.add(prompts[at].id);
     keepSaved();
     busy = false;
@@ -271,19 +302,23 @@ $("save").onclick = async () => {
     status($("status"), `સાચવી ન શકાયું, ફરી પ્રયત્ન કરો. · Could not save: ${e.message}`, "bad");
   } finally {
     busy = false;
-    for (const id of ["save", "redo", "play"]) $(id).disabled = false;
+    lock();
   }
 };
 
 // ---------- delete my recordings (an in-page confirm, never a browser dialog) ----------
 $("delete").onclick = () => {
+  if (starting || busy) return;
   $("confirm").hidden = false;
   $("delete").hidden = true;
   status($("delete-status"), "");
 };
 $("confirm-no").onclick = () => { $("confirm").hidden = true; $("delete").hidden = false; };
 $("confirm-yes").onclick = async () => {
-  $("confirm-yes").disabled = true;
+  if (starting || busy || deleting) return;
+  deleting = true;
+  deletes++;
+  lock();
   try {
     const r = await fetch(`/record/clips?k=${encodeURIComponent(KEY)}&speaker=${encodeURIComponent(speaker)}`,
                           { method: "DELETE" });
@@ -298,7 +333,8 @@ $("confirm-yes").onclick = async () => {
   } catch (e) {
     status($("delete-status"), `ડિલીટ ન થયું, ફરી પ્રયત્ન કરો. · Could not delete: ${e.message}`, "bad");
   } finally {
-    $("confirm-yes").disabled = false;
+    deleting = false;
+    lock();
     $("confirm").hidden = true;
     $("delete").hidden = false;
   }

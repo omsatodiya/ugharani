@@ -323,13 +323,19 @@ digits? WER is reported but is not the target; a wrong word that keeps the amoun
 - **3.1 Recording page** (`ugharani/recordings.py`, routes in `main.py`, `static/record.*`):
   - Off unless `RECORD_KEY` is set. Volunteers get `/record.html?k=<RECORD_KEY>`, which is not
     the owner's `DEMO_KEY`: it records clips and nothing else.
-  - A consent screen first, in Gujarati: what is recorded, why, who hears it (only the owner and
-    the evaluation), how long it is kept, and how to delete. Nothing is recorded before "હા".
-  - A random speaker id in the browser's storage; an optional region (Saurashtra, Ahmedabad,
-    North, South, Kutch). No name, phone or email is asked.
+  - A consent screen first, in Gujarati: what is recorded, why, who hears it (the owner; Gnani,
+    whose speech recognition is being tested, processes the audio into text; nobody else), how
+    long it is kept (until the owner deletes them after the evaluation, a manual step, or when
+    the volunteer asks), and how to delete. Nothing is recorded before "હા".
+  - A random speaker id (crypto, 24+ characters, never shown) in the browser's storage: a bearer
+    secret, all that proves a clip is that browser's. An optional region (Saurashtra, Ahmedabad,
+    North, South, Kutch), saved with the clips. No name, phone or email is asked.
   - One prompt at a time: record, play back, save or re-record, next. The mic path of the phone
     page (`mic-worklet.js`) gives 16 kHz PCM16; the browser uploads a WAV.
-  - The server checks the WAV (16 kHz, mono, PCM16, 0.3-20 s) and the prompt id.
+  - The server checks the WAV (16 kHz, mono, PCM16, 0.3-20 s) and the prompt id, and keeps at
+    most 200 clips per speaker, 3000 in all and 300 MB (429 past that). `RECORD_KEY` equal to
+    `DEMO_KEY` turns every `/record` route off (503). `GET /record/mine` lists a speaker's saved
+    prompts, so the page doesn't show clips the server no longer has.
   - "મારા રેકોર્ડિંગ ડિલીટ કરો" deletes all of that speaker's clips. The owner (`DEMO_KEY`) gets a
     summary, a zip export and delete-all.
   - Render's free disk is wiped when the server sleeps, so the owner exports the same day
