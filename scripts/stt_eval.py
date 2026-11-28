@@ -44,10 +44,10 @@ def business_name() -> tuple[str, str]:
     if path.is_file():
         conn = db.connect(str(path))
         try:
-            return get_settings(conn)["business_name_spoken"], f"the owner's ({path})"
+            return get_settings(conn)["business_name_spoken"], f"the owner's, from {path}"
         finally:
             conn.close()
-    return DEFAULTS["business_name_spoken"], "the default (no ledger)"
+    return DEFAULTS["business_name_spoken"], "the default: no ledger"
 
 
 def call_terms() -> list[str]:
