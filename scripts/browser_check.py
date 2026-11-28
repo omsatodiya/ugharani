@@ -30,6 +30,7 @@ MIC_WAV = Path(os.getenv("MIC_WAV", "out/fake_mic.wav"))  # written by fake_voic
 CHROME = next((p for p in [os.getenv("CHROME", ""),
                            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                           "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                            shutil.which("google-chrome") or "", shutil.which("chromium") or ""]
                if p and Path(p).exists()), None)
 

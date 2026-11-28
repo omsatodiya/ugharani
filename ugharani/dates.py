@@ -27,10 +27,11 @@ WEEKDAYS = [  # Monday first, as date.weekday()
 NEXT = {"આવતા", "આવતે", "આવતી", "આવતો", "અગલે", "અગલા", "અગલી", "next", "aavta", "agle"}
 THIS = {"આ", "ઇસ", "ઈસ", "this"}
 TOMORROW = {"કાલે", "કાલ", "કલ", "tomorrow", "kale"}
-DAY_AFTER = {"પરમ", "પરમદિવસે", "પરસોં", "parmdivse"}
+DAY_AFTER = {"પરમ", "પરમદિવસે", "પરસોં", "પરસો", "પરસું", "parmdivse"}
 TODAY = {"આજે", "આજ", "today", "aaje"}
 WEEK = ("અઠવાડ", "હફ્ત", "હફત", "week", "athvad", "hafta")
 MONTH = ("મહિન", "મહીન", "month", "mahin")
+MONTH_END = ("અંત", "આખર", "આખિર", "છેલ્લ", "akhir", "aakhir", "end")  # "મહિનાના અંતે", Hindi "મહીને કે આખિર તક"
 
 AFTER = {"પછી", "પછીથી", "બાદ", "બાદમાં", "after", "pachhi"}      # "દિવાળી પછી": no end
 BEFORE = {"પહેલાં", "પહેલા", "પેલા", "પહેલે", "before"}             # "દિવાળી પહેલાં": by then
@@ -62,6 +63,7 @@ FESTIVAL_WORDS = {  # stems; the word may be inflected ("દિવાળીએ",
 }
 FESTIVAL_AFTER_WORD = {  # two words: (first, stem of the second)
     ("દેવ", "દિવાળી"): "dev_diwali", ("લાભ", "પાંચમ"): "labh_pancham",
+    ("લાભ", "5"): "labh_pancham",  # (Prisma's ITN writes "લાભ પાંચમ" as "લાભ 5"; exact, below)
     ("બેસતું", "વર્ષ"): "new_year", ("બેસતા", "વર્ષ"): "new_year", ("નવા", "વર્ષ"): "new_year",
     ("નવું", "વર્ષ"): "new_year", ("નવી", "સાલ"): "new_year", ("બેસતી", "સાલ"): "new_year",
 }
@@ -74,9 +76,27 @@ DEVANAGARI = {**{c: c + 0x180 for c in range(0x0901, 0x0964) if c != 0x093C},
               **{0x0966 + i: ord("0") + i for i in range(10)}, 0x093C: None}
 
 
+# Prisma writes some dates in English: "5 December", "5th December", "December 5"
+ENGLISH_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august",
+                  "september", "october", "november", "december"]
+ENGLISH_MONTH_WORDS = {m: i for i, m in enumerate(ENGLISH_MONTHS)} | {
+    m[:3]: i for i, m in enumerate(ENGLISH_MONTHS)} | {"sept": 8}  # whole words only ("maybe" is no May)
+_MONTH_WORD = "(" + "|".join(sorted(ENGLISH_MONTH_WORDS, key=len, reverse=True)) + ")"
+_ENGLISH_MONTH = re.compile(r"\b" + _MONTH_WORD + r"\b")
+_ORDINAL = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\b")
+_MONTH_DAY = re.compile(r"\b" + _MONTH_WORD + r"\s+(\d{1,2})\b(?!\s*,?\d)")
+
+
+def _english_dates(text: str) -> str:
+    """"5th December" -> "5 ડિસેમ્બર", "December 5" -> "5 ડિસેમ્બર", for the Gujarati readers."""
+    text = _ORDINAL.sub(r"\1", text)
+    text = _MONTH_DAY.sub(lambda m: f"{m.group(2)} {m.group(1)}", text)
+    return _ENGLISH_MONTH.sub(lambda m: MONTHS[ENGLISH_MONTH_WORDS[m.group(1)]], text)
+
+
 def _plain(text: str) -> str:
     # "ઑક્ટોબર" and "ઓક્ટોબર" are both written
-    return text.translate(DEVANAGARI).lower().replace("ઑ", "ઓ")
+    return _english_dates(text.translate(DEVANAGARI).lower()).replace("ઑ", "ઓ")
 
 
 MONTH_NAMES = [_plain(m) for m in MONTHS]
@@ -232,7 +252,7 @@ def _relative_span(tok: str, prev: str, nxt: str, today: date) -> Span | None:
         if prev in NEXT:
             first = _next_month(today)
             return (first, _month_end(first))
-        if prev in THIS or nxt.startswith(("અંત", "આખર", "છેલ્લ")) or tok.startswith("મહિનાના"):
+        if prev in THIS or nxt.startswith(MONTH_END) or tok.startswith("મહિનાના"):
             return (today, _month_end(today))  # "આ મહિને", "મહિનાના અંતે"
     return None
 
@@ -263,6 +283,8 @@ def _relative(tokens: list[str], today: date) -> list[Span]:
     for i, tok in enumerate(tokens):
         prev = tokens[i - 1] if i else ""
         nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if nxt in CONNECTORS and i + 2 < len(tokens) and tokens[i + 2].startswith(MONTH_END):
+            nxt = tokens[i + 2]  # "મહીને કે આખિર": the end, past the connector
         # "આ મહિને 10 તારીખે", "આવતા મહિનાની 5 તારીખે": the week or month only places the day
         # (read by _calendar_dates), it is no date of its own
         if tok.startswith(WEEK + MONTH) and nxt[:1].isdigit() and tokens[i + 2:i + 3] and \
@@ -289,7 +311,7 @@ def _festivals(tokens: list[str], today: date) -> list[Span]:
     for i, tok in enumerate(tokens):
         prev = tokens[i - 1] if i else ""
         name = next((n for (first, second), n in FESTIVAL_AFTER_WORD.items()
-                     if prev == first and tok.startswith(second)), None)
+                     if prev == first and (tok == second if second.isdigit() else tok.startswith(second))), None)
         stem = None
         if name:
             stem = next(second for (first, second), n in FESTIVAL_AFTER_WORD.items()

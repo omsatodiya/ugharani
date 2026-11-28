@@ -88,3 +88,33 @@ def test_a_festival_on_its_day_must_be_ahead():
     later = date(2027, 11, 15)
     assert dates.spans("દિવાળીએ પેમેન્ટ આપી દેજો.", later) == [(later, dates.OPEN)]
     assert dates.spans("દિવાળી પછી", date(2027, 11, 5)) == [(date(2027, 10, 29), dates.OPEN)]  # (the recent one)
+
+
+def test_month_end_in_hindi_past_a_connector():
+    from datetime import date as d
+    day = d(2026, 11, 28)
+    end = [(day, d(2026, 11, 30))]
+    assert dates.spans("મહીને કે આખિર તક કર દૂંગા", day) == end
+    assert dates.spans("महीने के आखिर तक", day) == end
+    assert dates.spans("મહિનાના અંતે", day) == end
+    assert dates.spans("महीने के akhir तक कर दूंगा।", day) == end  # (Prisma wrote "akhir" in Latin)
+
+
+def test_dates_as_prisma_writes_them():
+    from datetime import date as d
+    day = d(2026, 11, 28)
+    fifth = [(d(2026, 12, 5), d(2026, 12, 5))]
+    assert dates.spans("5 December એ ચેક જમા થશે.", day) == fifth  # English months, as Prisma writes
+    assert dates.spans("5th December એ ચેક", day) == fifth
+    assert dates.spans("3rd march", day) == [(d(2027, 3, 3), d(2027, 3, 3))]
+    assert dates.spans("લાભ 5 પછી", day) == [(d(2026, 11, 14), dates.OPEN)]  # ITN: "લાભ પાંચમ"
+    assert dates.spans("પેમેન્ટ તો પરસો હી", day) == [(d(2026, 11, 30), d(2026, 11, 30))]
+    assert dates.spans("may be કાલે", day) == [(d(2026, 11, 29), d(2026, 11, 29))]  # ("may" alone)
+
+
+def test_english_months_only_as_whole_words():
+    from datetime import date as d
+    day = d(2026, 11, 28)
+    assert dates.spans("maybe 5 દિવસમાં આપીશ", day) == [(day, d(2026, 12, 3))]  # "maybe" is no May
+    assert dates.spans("december 5 સુધી", day) == [(day, d(2026, 12, 5))]
+    assert dates.spans("લાભ 50 પછી", day) == []  # (only "લાભ 5" is the festival)

@@ -159,6 +159,7 @@ def test_a_whole_call_from_hello_to_goodbye(phone):
     # Gemini saw the whole conversation so far each time
     assert rec["histories"][1][-1] == {"who": "customer", "text": "10 તારીખે RTGS કરી દઈશ"}
     assert "રમેશભાઈ" in rec["keyterms"] and "મનીષભાઈ" in rec["keyterms"]
+    assert "RTGS" in rec["keyterms"] and "ચેક" in rec["keyterms"]  # (the payment words, as measured)
 
 
 def test_the_opening_was_made_while_ringing(phone):

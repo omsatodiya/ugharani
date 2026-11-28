@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="gu">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#e6effd">
+  <meta name="robots" content="noindex">
+  <title>અવાજ રેકોર્ડિંગ · Ugharani</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif&family=Inter:wght@300;400;500;600&family=Noto+Sans+Gujarati:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/ui.css">
+  <link rel="stylesheet" href="/record.css">
+</head>
+<body class="sky">
+  <!-- Volunteers read short made-up lines, so we can check how well the system hears Gujarati.
+       Open as /record.html?k=<RECORD_KEY>. -->
+  <header class="top">
+    <span class="brand"><span class="mark">ઉ</span><span class="brand-name"><b>Ugharani</b><span>Voice recording</span></span></span>
+  </header>
+
+  <main class="wrap">
+    <section id="loading" class="card pad">
+      <p class="muted">ખુલી રહ્યું છે… <small>Loading…</small></p>
+    </section>
+
+    <section id="invalid" class="card pad" hidden>
+      <h1>આ લિંક ચાલતી નથી <small>This link is not valid</small></h1>
+      <p>જેમણે લિંક મોકલી હોય તેમની પાસેથી સાચી લિંક માગો.
+        <small>Ask the person who sent it for the right link.</small></p>
+    </section>
+
+    <section id="consent" class="card pad" hidden>
+      <h1>તમારો અવાજ, થોડી મિનિટ માટે <small>Your voice, for a few minutes</small></h1>
+      <dl class="facts">
+        <dt>શું રેકોર્ડ થશે? <small>What is recorded</small></dt>
+        <dd>તમે લગભગ <b data-count>50</b> ટૂંકી લાઇનો વાંચો તેનો અવાજ. બધાં નામ, રકમ અને નંબર બનાવટી છે.
+          <small>Your voice reading about 50 short, made-up lines.</small></dd>
+        <dt>શા માટે? <small>Why</small></dt>
+        <dd>અમારી સિસ્ટમ ગુજરાતી કેટલું સાચું સાંભળે છે તે તપાસવા.
+          <small>To check how well the system hears Gujarati.</small></dd>
+        <dt>કોણ સાંભળશે? <small>Who hears it</small></dt>
+        <dd>આ વ્યવસાયના માલિક. અને Gnani (જે કંપનીની વાણી-ઓળખ સિસ્ટમ તપાસાય છે) અવાજને લખાણમાં
+          ફેરવવા તેને પ્રોસેસ કરે છે. બીજા કોઈને નહીં.
+          <small>The business owner. Gnani, the speech-recognition company whose system is being
+          tested, processes the audio to turn it into text. Nobody else.</small></dd>
+        <dt>કેટલો સમય રખાશે? <small>How long it is kept</small></dt>
+        <dd>તપાસ પૂરી થયા પછી માલિક ડિલીટ કરે ત્યાં સુધી, અથવા તમે કહો ત્યારે ડિલીટ.
+          <small>Until the owner deletes them after the evaluation, or when you ask.</small></dd>
+        <dt>કેવી રીતે ડિલીટ કરવું? <small>How to delete</small></dt>
+        <dd>આ પેજ પરનું "મારા રેકોર્ડિંગ ડિલીટ કરો" બટન, અથવા માલિકને કહો.
+          <small>The delete button on this page, or ask the owner.</small></dd>
+      </dl>
+      <p class="note">તમારું નામ, ફોન કે ઇમેઇલ પૂછવામાં નહીં આવે. તમે વિસ્તાર પસંદ કરો તો તે રેકોર્ડિંગ સાથે સચવાશે.
+        <small>No name, phone or email is asked. If you choose a region, it is saved with the recordings.</small></p>
+      <label class="field">
+        <span>તમે ક્યાંના છો? (મરજિયાત) <small>Where are you from? (optional)</small></span>
+        <select id="region" class="input">
+          <option value="">— કહેવું નથી · Prefer not to say —</option>
+          <option value="saurashtra">સૌરાષ્ટ્ર · Saurashtra</option>
+          <option value="ahmedabad">અમદાવાદ · Ahmedabad</option>
+          <option value="north">ઉત્તર ગુજરાત · North Gujarat</option>
+          <option value="south">દક્ષિણ ગુજરાત · South Gujarat</option>
+          <option value="kutch">કચ્છ · Kutch</option>
+        </select>
+      </label>
+      <button id="agree" class="btn primary lg wide">હા, હું સંમત છું <small>Yes, I agree</small></button>
+      <p id="resume-note" class="muted center" hidden></p>
+    </section>
+
+    <section id="record" class="card pad" hidden>
+      <div class="bar">
+        <span class="pill" id="progress">1 / 50</span>
+        <span class="pill good dot" id="saved-count">0 સાચવ્યા</span>
+      </div>
+      <div class="meter" aria-hidden="true"><span id="meter-fill"></span></div>
+      <p class="hint" id="hint">આ લાઇન સામાન્ય રીતે, ફોન પર બોલતા હો તેમ વાંચો <small>Read it as you would on a phone call</small></p>
+      <blockquote class="prompt" id="prompt-text"></blockquote>
+      <p class="tag" id="prompt-tag"></p>
+
+      <div class="rec-zone">
+        <button id="rec" class="rec" aria-label="Record"><span class="dot-in"></span></button>
+        <p class="rec-label" id="rec-label">રેકોર્ડ કરવા ટૅપ કરો <small>Tap to record</small></p>
+      </div>
+
+      <div class="take" id="take" hidden>
+        <button id="play" class="btn"><svg class="i" aria-hidden="true"><use href="/icons.svg#play"/></svg>સાંભળો <small>Play</small></button>
+        <button id="redo" class="btn">ફરી રેકોર્ડ <small>Re-record</small></button>
+        <button id="save" class="btn primary">સાચવો <small>Save</small></button>
+      </div>
+      <p class="status" id="status" role="status"></p>
+
+      <div class="nav-row">
+        <button id="prev" class="btn small">← પાછળ <small>Back</small></button>
+        <button id="skip" class="btn small">છોડો <small>Skip</small> →</button>
+      </div>
+    </section>
+
+    <section id="done" class="card pad" hidden>
+      <h1>આભાર! <small>Thank you!</small></h1>
+      <p id="done-text"></p>
+      <button id="again" class="btn primary wide" hidden>છોડેલી લાઇનો વાંચો <small>Record the skipped lines</small></button>
+    </section>
+
+    <section id="danger" class="card pad soft" hidden>
+      <button id="delete" class="btn danger wide">મારા રેકોર્ડિંગ ડિલીટ કરો <small>Delete my recordings</small></button>
+      <div id="confirm" class="confirm" hidden>
+        <p>તમારા બધા રેકોર્ડિંગ કાયમ માટે ડિલીટ થશે. ખાતરી છે? <small>All your recordings will be deleted for good. Sure?</small></p>
+        <div class="row">
+          <button id="confirm-no" class="btn">ના <small>No</small></button>
+          <button id="confirm-yes" class="btn danger solid">હા, ડિલીટ કરો <small>Yes, delete</small></button>
+        </div>
+      </div>
+      <p class="status" id="delete-status" role="status"></p>
+    </section>
+  </main>
+  <script src="/record.js"></script>
+</body>
+</html>

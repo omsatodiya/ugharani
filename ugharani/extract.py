@@ -119,10 +119,23 @@ class ParsedEntry:
         return not self.missing
 
 
+DAY_MARKS = ("તારીખ", "tarikh", "तारीख")  # a number before it is a day, not money
+HUNDREDS_EXTRA = {"બસો": 200, "દોઢસો": 150, "અઢીસો": 250}
+
+
+def _hundreds(tok: str) -> int | None:
+    """'પાંચસો' (500), 'નવસો', 'બસો': hundreds written as one word."""
+    if tok in HUNDREDS_EXTRA:
+        return HUNDREDS_EXTRA[tok]
+    if tok.endswith("સો") and isinstance(n := NUMBER_WORDS.get(tok[:-2]), int) and 1 <= n <= 9:
+        return n * 100
+    return None
+
+
 def _number(tok: str) -> float | None:
     if tok[0].isdigit():
         return float(tok.replace(",", ""))
-    return NUMBER_WORDS.get(tok)
+    return NUMBER_WORDS.get(tok) or _hundreds(tok)
 
 
 def _magnitude(tok: str) -> int | None:
@@ -154,6 +167,14 @@ def _duration_unit(tok: str) -> int | None:
     return next((days for stem, days in DURATION_STEMS.items() if tok.startswith(stem)), None)
 
 
+def _itn_magnitude(value: float) -> int:
+    """The lakh or thousand a round ITN number counts in: 2,00,000 -> 1,00,000; 7,000 -> 1,000."""
+    for mag in (10_000_000, 100_000, 1_000):
+        if value >= mag and value % mag == 0 and value // mag < 100:
+            return mag
+    return 0
+
+
 def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
     """Find numbers like '2,40,000', '2.4 lakh', 'be lakh chaalis hazaar'.
 
@@ -173,9 +194,16 @@ def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
                 continue
         start = i
         if fraction is not None and not _magnitude(tokens[i + 1]):  # 'સાડા ત્રણ' = 3.5
-            val, i = val + fraction, i + 1
+            whole_mag = _itn_magnitude(val) if tokens[i + 1][0].isdigit() and not (
+                i + 2 < len(tokens) and _magnitude(tokens[i + 2])) else 0
+            # Prisma's ITN: 'પોણા બે લાખ' -> 'પોણા 2,00,000' (the fraction is of the lakh)
+            val, i = val + fraction * (whole_mag or 1), i + 1
         is_digit = tokens[i][0].isdigit()
         total, chunk, used_magnitude, last_mag = 0.0, val, False, 0
+        if fraction is None and _hundreds(tokens[start]) and not (
+                start + 1 < len(tokens) and _magnitude(tokens[start + 1])):  # ('બસો હજાર' is 2,00,000)
+            # 'નવસો નવ્વાણું': hundreds as a magnitude
+            total, chunk, used_magnitude, last_mag = val, 0.0, True, 100
         i += 1
         while i < len(tokens):
             if mag := _magnitude(tokens[i]):
@@ -188,6 +216,19 @@ def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
             ):
                 chunk = _number(tokens[i])  # 'be lakh chaalis hazaar'
                 i += 1
+            elif (used_magnitude and chunk == 0 and (h := _hundreds(tokens[i])) and h < last_mag
+                  and not (i + 1 < len(tokens) and _duration_unit(tokens[i + 1]))):  # not 'બસો દિવસમાં'
+                total, last_mag = total + h, 100  # 'બાર હજાર પાંચસો'
+                i += 1
+            elif (
+                used_magnitude and chunk == 0 and last_mag == 100 and not tokens[i][0].isdigit()
+                and isinstance(n := NUMBER_WORDS.get(tokens[i]), int) and 1 <= n <= 99
+                and not (i + 1 < len(tokens) and (_duration_unit(tokens[i + 1]) or _magnitude(tokens[i + 1])
+                                                  or tokens[i + 1].startswith(DAY_MARKS) or tokens[i + 1] == "તા"))
+            ):
+                chunk = n  # 'નવસો નવ્વાણું', 'પાંચ સો પચીસ' (not 'પાંચ સો પંદર તારીખે')
+                i += 1
+                break
             elif (
                 used_magnitude and chunk == 0 and tokens[i][0].isdigit() and 100 <= _number(tokens[i]) < last_mag
                 and not (i + 1 < len(tokens) and _duration_unit(tokens[i + 1]))  # not '2 lakh, 60 divas'
