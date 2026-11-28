@@ -286,3 +286,7 @@ def test_a_day_of_the_month_is_no_amount_said():
     assert check("તો ₹1,19,990 10 તારીખે, બરાબર ને?", said=["10 તારીખે આપીશ"])  # (balance - 10)
     assert check("તો ₹1,19,990 10 તારીખે, બરાબર ને?", said=["10 ઑક્ટોબરનું બિલ છે"])
     assert check("તો ₹60,000 શુક્રવારે, બરાબર ને?", said=["60 હજાર તાત્કાલિક આપું"]) is None  # not "તા."
+
+
+def test_an_english_date_is_no_amount_said():
+    assert guard._numbers("5 December એ 50 હજાર") == {50000}

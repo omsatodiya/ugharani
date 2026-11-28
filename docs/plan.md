@@ -338,7 +338,7 @@ digits? WER is reported but is not the target; a wrong word that keeps the amoun
   - `synthetic`: every prompt in 2 Timbre voices (cached). A baseline the same night, before any
     volunteer records; clean speech, so an upper bound.
   - `fleurs`: Google FLEURS `gu_in` test split from Hugging Face, converted to the clip format.
-    Read Wikipedia sentences: for WER and names only.
+    Read Wikipedia sentences: for WER only (they have no prompt, so nothing else is checked).
   - `pull`: the server's export zip into `out/stt_data/recorded`.
   - IndicVoices needs a gated Hugging Face account; `indicvoices` works with `HF_TOKEN` if the
     owner has access, else says how to request it.
@@ -362,7 +362,8 @@ digits? WER is reported but is not the target; a wrong word that keeps the amoun
   and dates.
 - **Done (Nov 28)**: built, measured on 140 clips (synthetic and FLEURS) and checked end to end;
   results and what was fixed in `docs/hearing.md`. Amounts 36/36, dates 38/40, names 36/36 after
-  seven fixes to our own readers; keyterms kept (payment words added to calls); `indic-auto`
+  seven fixes to our own readers; keyterms kept (names and WER a little better; dates within
+  run-to-run variation), payment words added to calls; `indic-auto`
   and a substitution map not needed. Waiting on: volunteers' recordings, then the target.
 - **Built by** two agents in their own worktrees, with disjoint files: the recording page (3.1)
   and the data and scorer (3.2-3.3). The prompts, the merge, 3.4 and the real runs are done on

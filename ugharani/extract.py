@@ -119,6 +119,7 @@ class ParsedEntry:
         return not self.missing
 
 
+DAY_MARKS = ("તારીખ", "tarikh", "तारीख")  # a number before it is a day, not money
 HUNDREDS_EXTRA = {"બસો": 200, "દોઢસો": 150, "અઢીસો": 250}
 
 
@@ -199,6 +200,8 @@ def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
             val, i = val + fraction * (whole_mag or 1), i + 1
         is_digit = tokens[i][0].isdigit()
         total, chunk, used_magnitude, last_mag = 0.0, val, False, 0
+        if fraction is None and _hundreds(tokens[start]):  # 'નવસો નવ્વાણું': hundreds as a magnitude
+            total, chunk, used_magnitude, last_mag = val, 0.0, True, 100
         i += 1
         while i < len(tokens):
             if mag := _magnitude(tokens[i]):
@@ -211,15 +214,17 @@ def _number_groups(tokens: list[str]) -> list[tuple[float, int, int]]:
             ):
                 chunk = _number(tokens[i])  # 'be lakh chaalis hazaar'
                 i += 1
-            elif used_magnitude and chunk == 0 and (h := _hundreds(tokens[i])) and h < last_mag:
+            elif (used_magnitude and chunk == 0 and (h := _hundreds(tokens[i])) and h < last_mag
+                  and not (i + 1 < len(tokens) and _duration_unit(tokens[i + 1]))):  # not 'બસો દિવસમાં'
                 total, last_mag = total + h, 100  # 'બાર હજાર પાંચસો'
                 i += 1
             elif (
                 used_magnitude and chunk == 0 and last_mag == 100 and not tokens[i][0].isdigit()
                 and isinstance(n := NUMBER_WORDS.get(tokens[i]), int) and 1 <= n <= 99
-                and not (i + 1 < len(tokens) and (_duration_unit(tokens[i + 1]) or _magnitude(tokens[i + 1])))
+                and not (i + 1 < len(tokens) and (_duration_unit(tokens[i + 1]) or _magnitude(tokens[i + 1])
+                                                  or tokens[i + 1].startswith(DAY_MARKS) or tokens[i + 1] == "તા"))
             ):
-                chunk = n  # 'નવસો નવ્વાણું', 'પાંચ સો પચીસ'
+                chunk = n  # 'નવસો નવ્વાણું', 'પાંચ સો પચીસ' (not 'પાંચ સો પંદર તારીખે')
                 i += 1
                 break
             elif (

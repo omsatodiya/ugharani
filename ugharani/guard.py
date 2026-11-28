@@ -54,7 +54,7 @@ DAY_WORDS = ("તારીખ", "tarikh", "तारीख", *dates.MONTH_NAMES)
 
 def _is_day_word(token: str) -> bool:
     token = token.replace("ઑ", "ઓ")  # ("ઑક્ટોબર", "ઓક્ટોબર")
-    return token == "તા" or token.startswith(DAY_WORDS)
+    return token == "તા" or token.startswith(DAY_WORDS) or token in dates.ENGLISH_MONTH_WORDS
 
 
 def _numbers(text: str) -> set[int]:

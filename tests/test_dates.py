@@ -110,3 +110,11 @@ def test_dates_as_prisma_writes_them():
     assert dates.spans("લાભ 5 પછી", day) == [(d(2026, 11, 14), dates.OPEN)]  # ITN: "લાભ પાંચમ"
     assert dates.spans("પેમેન્ટ તો પરસો હી", day) == [(d(2026, 11, 30), d(2026, 11, 30))]
     assert dates.spans("may be કાલે", day) == [(d(2026, 11, 29), d(2026, 11, 29))]  # ("may" alone)
+
+
+def test_english_months_only_as_whole_words():
+    from datetime import date as d
+    day = d(2026, 11, 28)
+    assert dates.spans("maybe 5 દિવસમાં આપીશ", day) == [(day, d(2026, 12, 3))]  # "maybe" is no May
+    assert dates.spans("december 5 સુધી", day) == [(day, d(2026, 12, 5))]
+    assert dates.spans("લાભ 50 પછી", day) == []  # (only "લાભ 5" is the festival)

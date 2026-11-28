@@ -47,7 +47,7 @@ clips were heard in every later run). Those are now retried; the later runs hear
 
 Apart from the empty sessions, almost every miss was **our reader**, not Prisma. Prisma heard the words; we didn't read them:
 
-| Heard (Prisma) | Was read as | Fix |
+| Text (Prisma's, or the prompt's own) | Was read as | Fix |
 |---|---|---|
 | "બાર હજાર પાંચસો" (prompt text) | 12,000 | hundreds as one word: "પાંચસો", "નવસો", "બસો" |
 | "નવ્વાણું હજાર નવસો નવ્વાણું" (prompt text) | 99,000 | the same, plus a number after the hundreds |
@@ -66,9 +66,12 @@ What Prisma itself got wrong, in the 300 prompt clips scored after the fixes (3 
 ### Keyterms and language
 
 - **Keyterms**: with the call's terms (business name and payment words) names were 36/36 and
-  WER 0.25; without, 35/36 (the business name came back in Latin) and 0.28. Dates moved by single
-  clips either way (run-to-run variation). Small gain, nothing worse, so calls now send the
-  payment words too (`gu.PAYMENT_TERMS`), as the measurement did.
+  WER 0.25; without, 35/36 (the business name came back in Latin) and 0.28. Dates were 38/40
+  with them and 40/40 without, but the two date misses were "akhir" in Latin (a reader gap, fixed
+  since) and "કલ" heard as "કર", which also happened under `indic-auto` and not in every run:
+  within run-to-run variation on 100 clips, not an effect of the keyterms. A small gain on names
+  and WER, then, so calls now send the payment words too (`gu.PAYMENT_TERMS`), as measured. To be
+  re-checked on the volunteers' recordings.
 - **`indic-auto`**: the same accuracy as `gu-IN`, and it called only 1 of 10 Hindi clips Hindi
   (9 came back as `gu-IN`); no Gujarati clip was called Hindi. It adds nothing over the word
   check from Phase 2, so `STT_MULTI_LANGUAGE` stays off.

@@ -120,3 +120,11 @@ def test_a_fraction_before_prismas_round_number_is_of_the_lakh():
     assert guard._numbers("સવા 1,00,000") == {125000}
     assert guard._numbers("સાડા 7,000") == {7500}
     assert guard._numbers("સાડા 12,500") == {12500}  # (not round: the fraction isn't of it)
+
+
+def test_hundreds_beside_days_and_durations():
+    from ugharani import guard
+    assert guard._numbers("નવસો નવ્વાણું રૂપિયા") == {999}  # hundreds at the start, then the rest
+    assert guard._numbers("પચાસ હજાર બસો દિવસમાં આપીશ") == {50000, 200}  # (200 days, not ₹50,200)
+    assert parse("પચાસ હજાર બસો દિવસમાં આપીશ", TODAY).amount == 50000
+    assert guard._numbers("પાંચ સો પંદર તારીખે આપીશ") == {500}  # the 15th, not ₹515
