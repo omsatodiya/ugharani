@@ -230,7 +230,10 @@ def stt_languages() -> str:
     return MULTI_LANGUAGE if os.getenv("STT_MULTI_LANGUAGE", "").strip() in ("1", "true") else "gu-IN"
 
 
-def live_headers(keyterms: list[str] | None = None) -> dict[str, str]:
+MAX_SUBSTITUTIONS = 10  # Prisma's limit per session; a bad map closes with 1008 "Invalid x-substitution-map"
+
+
+def live_headers(keyterms: list[str] | None = None, substitutions: list[dict] | None = None) -> dict[str, str]:
     s = get_settings()
     headers = {
         "x-api-key-id": s.gnani_api_key,
@@ -247,17 +250,24 @@ def live_headers(keyterms: list[str] | None = None) -> dict[str, str]:
     if keyterms:
         # Headers are ASCII; the docs say to JSON-escape non-ASCII terms.
         headers["keyterms"] = json.dumps(keyterms[:200])
+    if substitutions:
+        # [{"patterns": ["..."], "replacement": "..."}]: applied after ITN, whole words, any case
+        if len(substitutions) > MAX_SUBSTITUTIONS:
+            raise GnaniError(f"at most {MAX_SUBSTITUTIONS} substitution rules per session")
+        headers["enable_substitution"] = "true"
+        headers["substitution_map"] = json.dumps(substitutions)
     return headers
 
 
 @asynccontextmanager
-async def live_stt(keyterms: list[str] | None = None) -> AsyncIterator[LiveSTT]:
+async def live_stt(keyterms: list[str] | None = None,
+                   substitutions: list[dict] | None = None) -> AsyncIterator[LiveSTT]:
     """Open wss://.../stt/v3/stream for one call."""
     s = get_settings()
     _spend()
     url = s.gnani_base_url.replace("https://", "wss://").replace("http://", "ws://") + "/stt/v3/stream"
     try:
-        ws = await websockets.connect(url, additional_headers=live_headers(keyterms), open_timeout=10,
+        ws = await websockets.connect(url, additional_headers=live_headers(keyterms, substitutions), open_timeout=10,
                                       max_size=2**20)
     except (websockets.InvalidStatus, websockets.InvalidHandshake, OSError, TimeoutError) as e:
         raise GnaniError(f"live STT connect failed: {e}") from None
