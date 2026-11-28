@@ -17,14 +17,14 @@ from datetime import date
 from pathlib import Path
 
 from ugharani import dates, guard, names
+from ugharani.lang import gu
 from ugharani.lang.gu_prompts import BY_ID
 
 SAMPLE_RATE = 16000
 
 # What a call tells Prisma to listen for, besides the customer's own name, firm and city (which
 # a clip can't supply without giving away the answer): the payment words of any call.
-PAYMENT_TERMS = ["RTGS", "NEFT", "UPI", "UTR", "IMPS", "Google Pay", "PhonePe", "Paytm", "WhatsApp",
-                 "ચેક", "પેમેન્ટ", "બેંક", "રોકડા", "સ્ટેટમેન્ટ", "બિલ", "હજાર", "લાખ", "તારીખ"]
+PAYMENT_TERMS = gu.PAYMENT_TERMS  # (what every call sends Prisma as keyterms)
 
 # A Latin word may come back in Gujarati script, said letter by letter or as the word sounds.
 # (Compared without spaces, so "આર ટી જી એસ" is "આરટીજીએસ".)

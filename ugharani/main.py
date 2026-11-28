@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ugharani import agent, clock, db, followup, gnani, guard, live, llm, recordings, reminders, speech
 from ugharani.extract import ParsedEntry, merge, missing_fields, parse
-from ugharani.lang import gu_prompts
+from ugharani.lang import gu, gu_prompts
 from ugharani.seed import seed
 
 log = logging.getLogger("uvicorn.error")
@@ -490,7 +490,7 @@ async def live_call(ws: WebSocket, call_id: int) -> None:
     session = live.LiveCall(rules, customer, clock.today(), previous, ws.send_bytes, ws.send_json)
     try:
         terms = [customer["name"], *(customer.get(k) for k in ("firm", "city", "deals_with")),
-                 rules["business_name_spoken"]]
+                 rules["business_name_spoken"], *gu.PAYMENT_TERMS]
         async with gnani.live_stt([t for t in terms if t]) as stt:
             async def from_phone():
                 while not session.done.is_set():
