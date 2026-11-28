@@ -130,7 +130,10 @@ async def evaluate(clips: list[hearing.Clip], terms: list[str] | None, substitut
                 try:
                     got = await (hear_rest(clip, terms) if rest
                                  else hear_live(clip.pcm(), terms, substitutions, speed, quiet))
-                    break
+                    if got["heard"].strip() or attempt + 1 == ATTEMPTS:
+                        break
+                    # (nothing at all for a clip of speech: a session that went quiet, tried again)
+                    await asyncio.sleep(RETRY_PAUSE)
                 except (gnani.GnaniError, OSError, websockets.WebSocketException) as e:
                     result["error"] = f"{type(e).__name__}: {e}"
                     if attempt + 1 < ATTEMPTS:
@@ -190,7 +193,8 @@ def main(argv: list[str] | None = None) -> int:
     # gnani._spend caps paid calls per process (a public server's guard); this run has its own cap.
     # (REST may retry once on a busy gateway.)
     need = len(clips) * (gnani.STT_ATTEMPTS if args.rest else 1)
-    os.environ["GNANI_DAILY_LIMIT"] = str(max(int(os.getenv("GNANI_DAILY_LIMIT", "150")), need + 5))
+    os.environ["GNANI_DAILY_LIMIT"] = str(max(int(os.getenv("GNANI_DAILY_LIMIT", "150")),
+                                             need * ATTEMPTS + 5))  # (retries open sessions too)
 
     results = asyncio.run(evaluate(clips, terms, substitutions, args.speed, args.concurrency, args.rest))
     args.out.mkdir(parents=True, exist_ok=True)

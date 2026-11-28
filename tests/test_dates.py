@@ -97,3 +97,15 @@ def test_month_end_in_hindi_past_a_connector():
     assert dates.spans("મહીને કે આખિર તક કર દૂંગા", day) == end
     assert dates.spans("महीने के आखिर तक", day) == end
     assert dates.spans("મહિનાના અંતે", day) == end
+
+
+def test_dates_as_prisma_writes_them():
+    from datetime import date as d
+    day = d(2026, 11, 28)
+    fifth = [(d(2026, 12, 5), d(2026, 12, 5))]
+    assert dates.spans("5 December એ ચેક જમા થશે.", day) == fifth  # English months, as Prisma writes
+    assert dates.spans("5th December એ ચેક", day) == fifth
+    assert dates.spans("3rd march", day) == [(d(2027, 3, 3), d(2027, 3, 3))]
+    assert dates.spans("લાભ 5 પછી", day) == [(d(2026, 11, 14), dates.OPEN)]  # ITN: "લાભ પાંચમ"
+    assert dates.spans("પેમેન્ટ તો પરસો હી", day) == [(d(2026, 11, 30), d(2026, 11, 30))]
+    assert dates.spans("may be કાલે", day) == [(d(2026, 11, 29), d(2026, 11, 29))]  # ("may" alone)

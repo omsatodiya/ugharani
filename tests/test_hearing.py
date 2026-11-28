@@ -280,6 +280,20 @@ def test_eval_retries_a_dropped_connection(monkeypatch, tmp_path):
     assert len(tries) == 2 and "error" not in r and r["scores"]["date_ok"] is True
 
 
+def test_eval_tries_again_when_a_session_hears_nothing(monkeypatch, tmp_path):
+    heard = iter(["", "પરમ દિવસે"])
+
+    async def hear_live(pcm, terms, substitutions=None, speed=1.0, quiet=None):
+        return {"heard": next(heard), "detected_language_code": "gu-IN", "errors": []}
+
+    monkeypatch.setattr(stt_eval, "hear_live", hear_live)
+    monkeypatch.setattr(stt_eval, "RETRY_PAUSE", 0)
+    hearing.write_clip(tmp_path, hearing.Clip(id="d01-z", source="synthetic", speaker="x", text="પરમ દિવસે",
+                                              recorded_on=DAY, prompt_id="d01"), tone())
+    [r] = asyncio.run(stt_eval.evaluate(hearing.load_clips(tmp_path), None, speed=100, quiet=0.05))
+    assert r["heard"] == "પરમ દિવસે"
+
+
 def test_max_sessions_refuses_before_opening_any(fake_prisma, tmp_path, capsys):
     opened, _ = fake_prisma
     for n in range(3):

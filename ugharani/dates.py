@@ -27,7 +27,7 @@ WEEKDAYS = [  # Monday first, as date.weekday()
 NEXT = {"આવતા", "આવતે", "આવતી", "આવતો", "અગલે", "અગલા", "અગલી", "next", "aavta", "agle"}
 THIS = {"આ", "ઇસ", "ઈસ", "this"}
 TOMORROW = {"કાલે", "કાલ", "કલ", "tomorrow", "kale"}
-DAY_AFTER = {"પરમ", "પરમદિવસે", "પરસોં", "parmdivse"}
+DAY_AFTER = {"પરમ", "પરમદિવસે", "પરસોં", "પરસો", "પરસું", "parmdivse"}
 TODAY = {"આજે", "આજ", "today", "aaje"}
 WEEK = ("અઠવાડ", "હફ્ત", "હફત", "week", "athvad", "hafta")
 MONTH = ("મહિન", "મહીન", "month", "mahin")
@@ -63,6 +63,7 @@ FESTIVAL_WORDS = {  # stems; the word may be inflected ("દિવાળીએ",
 }
 FESTIVAL_AFTER_WORD = {  # two words: (first, stem of the second)
     ("દેવ", "દિવાળી"): "dev_diwali", ("લાભ", "પાંચમ"): "labh_pancham",
+    ("લાભ", "5"): "labh_pancham",  # (Prisma's ITN writes "લાભ પાંચમ" as "લાભ 5")
     ("બેસતું", "વર્ષ"): "new_year", ("બેસતા", "વર્ષ"): "new_year", ("નવા", "વર્ષ"): "new_year",
     ("નવું", "વર્ષ"): "new_year", ("નવી", "સાલ"): "new_year", ("બેસતી", "સાલ"): "new_year",
 }
@@ -75,9 +76,26 @@ DEVANAGARI = {**{c: c + 0x180 for c in range(0x0901, 0x0964) if c != 0x093C},
               **{0x0966 + i: ord("0") + i for i in range(10)}, 0x093C: None}
 
 
+# Prisma writes some dates in English: "5 December", "5th December", "December 5"
+ENGLISH_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august",
+                  "september", "october", "november", "december"]
+_ENGLISH_MONTH = re.compile(r"\b(" + "|".join(m[:3] + m[3:].join(["(?:", ")?"]) for m in ENGLISH_MONTHS)
+                            + r")\b")
+_ORDINAL = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\b")
+_MONTH_DAY = re.compile(r"\b(" + "|".join(m[:3] for m in ENGLISH_MONTHS) + r")[a-z]*\s+(\d{1,2})\b(?!\s*,?\d)")
+
+
+def _english_dates(text: str) -> str:
+    """"5th December" -> "5 ડિસેમ્બર", "December 5" -> "5 ડિસેમ્બર", for the Gujarati readers."""
+    text = _ORDINAL.sub(r"\1", text)
+    text = _MONTH_DAY.sub(lambda m: f"{m.group(2)} {m.group(1)}", text)
+    return _ENGLISH_MONTH.sub(lambda m: MONTHS[next(i for i, n in enumerate(ENGLISH_MONTHS)
+                                                  if n.startswith(m.group(1)[:3]))], text)
+
+
 def _plain(text: str) -> str:
     # "ઑક્ટોબર" and "ઓક્ટોબર" are both written
-    return text.translate(DEVANAGARI).lower().replace("ઑ", "ઓ")
+    return _english_dates(text.translate(DEVANAGARI).lower()).replace("ઑ", "ઓ")
 
 
 MONTH_NAMES = [_plain(m) for m in MONTHS]
