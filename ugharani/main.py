@@ -516,7 +516,8 @@ async def live_call(ws: WebSocket, call_id: int) -> None:
         conn = db.connect()
         try:
             # "failed" only if nothing was said at all; otherwise it's a (short) call worth noting
-            followup.end_live_call(conn, call_id, session.history, ok=bool(session.history), flags=session.flags)
+            followup.end_live_call(conn, call_id, session.history, ok=bool(session.history), flags=session.flags,
+                                   timings=session.timings)
         finally:
             conn.close()
         if any(h["who"] == "customer" for h in session.history):

@@ -1180,3 +1180,68 @@ def test_the_public_demo_gets_a_few_calls_a_day_the_owner_always(phone, monkeypa
         with client.websocket_connect(f"/calls/{stranger['id']}/live") as ws:
             ws.receive()
     assert closed.value.code == 4429
+
+
+# ---------- how long she takes to answer (Phase 4) ----------
+
+def test_each_answer_is_timed_and_saved_with_the_call(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", "સારું. આવજો. <END>"]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        talk(ws, 0.6)  # their words, as audio: our detector hears them stop
+        hush(ws, 0.4)
+        ws.send_bytes("TEXT:10 તારીખે કરી દઈશ".encode())
+        until(ws, {"type": "end"})
+    timings = client.get(f"/calls/{call_id}").json()["timings"]
+    assert len(timings) == 2  # the intro answers "હા બોલો", then Gemini's reply
+    intro, reply = timings
+    assert intro["est"] and "llm" in intro  # (no audio from them: estimated from Gnani's silence)
+    assert "est" not in reply and reply["commit"] is False
+    assert 0 <= reply["transcript"] <= reply["sound"] <= reply["words"]
+    assert reply["sound"] <= reply["llm"] + 200 and reply["tts"] >= 0
+    assert reply["at"] > intro["at"]
+    calls = client.get("/calls").json()
+    assert calls[0]["timings"] == timings
+
+
+def test_a_reply_cut_off_before_any_sound_is_not_timed(phone):
+    client, call_id, rec = phone
+    rec["replies"] = [(0.5, "હા જી. શું કહો છો?"), "સારું. આવજો. <END>"]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": INTRO})
+        time.sleep(0.3)
+        say(ws, "એક વાત કહું")  # (more words before her slow reply started)
+        until(ws, {"type": "end"})
+    timings = client.get(f"/calls/{call_id}").json()["timings"]
+    assert len(timings) == 2 and all("sound" in t for t in timings)
+
+
+def test_turn_timing_record():
+    t = live.TurnTiming(stopped=10.0, estimated=False, transcript=10.4, started=2.0, committed=True)
+    t.mark("sound", 10.5)
+    t.mark("sound", 11.0)  # (the first time counts)
+    t.mark("words", 11.2)
+    t.tts = 0.31
+    assert t.record() == {"at": 8.0, "transcript": 400, "sound": 500, "words": 1200, "tts": 310, "commit": True}
+
+
+def test_latency_report():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("latency", Path(__file__).parent.parent / "scripts" / "latency.py")
+    latency = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(latency)
+    calls = [{"id": 1, "timings": [{"at": 5.0, "transcript": 600, "sound": 700, "words": 1500, "commit": True},
+                                   {"at": 9.0, "transcript": 800, "sound": 3400, "est": True}]},
+             {"id": 2, "timings": [{"at": 4.0, "transcript": 500, "sound": 900}]}]
+    out = "\n".join(latency.summary(calls))
+    assert "2 calls, 3 answered turns (1 committed early, 1 with the stop estimated)" in out
+    assert "sound           3    0.90s   3.40s   3.40s" in out
+    assert "NOT met" in out and "slow: call 1 at 9.0s" in out
+    assert latency.summary([]) == ["no timed turns"]
+    assert latency.pct([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90) == 9

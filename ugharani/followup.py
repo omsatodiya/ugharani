@@ -155,6 +155,7 @@ def _call(row: sqlite3.Row | None) -> dict | None:
     call["transcript"] = json.loads(call["transcript"]) if call["transcript"] else []
     call["flags"] = json.loads(call["flags"]) if call.get("flags") else []
     call["audit"] = json.loads(call["audit"]) if call.get("audit") else []
+    call["timings"] = json.loads(call["timings"]) if call.get("timings") else []
     return call
 
 
@@ -190,13 +191,14 @@ def set_status(conn: sqlite3.Connection, call_id: int, status: str) -> None:
 
 
 def end_live_call(conn: sqlite3.Connection, call_id: int, transcript: list[dict], ok: bool = True,
-                  flags: list[str] | None = None) -> None:
-    """The line dropped or someone hung up: keep what was said, and anything the checker stopped.
-    Notes are added after (finish_call)."""
-    conn.execute("UPDATE calls SET status = ?, transcript = ?, flags = ?, ended_at = ? "
+                  flags: list[str] | None = None, timings: list[dict] | None = None) -> None:
+    """The line dropped or someone hung up: keep what was said, anything the checker stopped,
+    and how long each answer took. Notes are added after (finish_call)."""
+    conn.execute("UPDATE calls SET status = ?, transcript = ?, flags = ?, timings = ?, ended_at = ? "
                  "WHERE id = ? AND status = 'in_progress'",
                  ("completed" if ok else "failed", json.dumps(transcript, ensure_ascii=False),
-                  json.dumps(flags or [], ensure_ascii=False), clock.now().isoformat(timespec="seconds"), call_id))
+                  json.dumps(flags or [], ensure_ascii=False), json.dumps(timings or []),
+                  clock.now().isoformat(timespec="seconds"), call_id))
     conn.commit()
 
 

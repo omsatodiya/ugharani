@@ -115,6 +115,7 @@ a.btn.small .i, button.btn.small .i { width: 14px; height: 14px; }
 .calls .turn { margin: 6px 0 0; font-size: 15px; padding: 8px 12px; border-radius: 12px; background: var(--sky-50); }
 .calls .turn b { color: var(--muted); font-weight: 600; }
 .why { color: var(--muted); font-size: 13px; }
+.calls .speed { color: var(--muted); font-size: 13px; }
 
 /* ---------- settings ---------- */
 .settings { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
