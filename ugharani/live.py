@@ -63,6 +63,10 @@ WORDS_WAIT = 2.0       # paused, they stopped, Gnani heard speech: wait this lon
 PAUSE_MAX = 8.0        # paused this long and still talking: they have the floor; she stops
 HOLD_WAIT = 60.0       # "એક મિનિટ": she waits this long in silence before "હેલો?"
 
+# Said the moment their words arrive, before Gemini has written anything (Phase 4): neutral, so
+# they fit any answer ("સારું." or "બરાબર." would agree before she knows what was said).
+ACK_AT_ONCE = ["જી.", "હા જી."]
+
 FIXED_LINES = [*FILLERS, *ACKS, HELLO, HELLO_SHORT, NO_ANSWER_BYE, SORRY, LINE_DROP_BYE, agent.HOLD]
 
 
@@ -191,6 +195,11 @@ class Audio(asyncio.Queue):
 STOP_LAG = vad.STOP_QUIET * vad.WINDOW / BYTES_PER_SECOND  # our detector says "stop" this long after the last word
 GNANI_SILENCE = 0.5  # Gnani closes an utterance after this much silence (x-min-silence-ms)
 STOP_SEEN = 3.0      # a "stop" this long before the transcript is still the end of these words
+
+
+def ack_enabled() -> bool:
+    """Say "જી." the moment their words arrive (ACK_AT_ONCE=0: wait for Gemini's)."""
+    return os.getenv("ACK_AT_ONCE", "1").strip() not in ("0", "false")
 
 
 def commit_enabled() -> bool:
@@ -424,6 +433,30 @@ class LiveCall:
         self._last_filler, self._filler_at, self._filled = text, self._now(), True
         log.info("call: filler %s", text)
 
+    def _ack_now(self) -> tuple[str, bytes] | None:
+        """"જી." from its clip as soon as their words arrive, while Gemini writes; Gemini's own
+        opening acknowledgement is then dropped, as after a filler. Not over her own voice, and at
+        most once in FILLER_GAP (a reply restarted by more words doesn't say it twice).
+        Decided (and the reply marked as acknowledged) before Gemini starts; said by _say_ack."""
+        now = self._now()
+        if (not ack_enabled() or self.speaking() or self._paused_at is not None
+                or now - self._filler_at < FILLER_GAP):
+            return None
+        text = random.choice([a for a in ACK_AT_ONCE if a != self._last_filler] or ACK_AT_ONCE)
+        pcm = speech.cached_pcm(text)
+        if pcm is None:  # (only ever a clip: it must be instant)
+            return None
+        self._last_filler, self._filler_at, self._filled = text, now, True
+        return text, pcm
+
+    async def _say_ack(self, ack: tuple[str, bytes]) -> None:
+        text, pcm = ack
+        pcm = b"".join([c async for c in speech.trimmed(_once(pcm))])
+        start = max(self._now(), self._speaking_until)
+        await self._audio(pcm)
+        self._on_timeline(text, start, self._speaking_until)  # so its echo is known as hers
+        log.info("call: ack at once %s", text)
+
     async def _reply(self, lead_in: str | None = None) -> None:
         """Gemini's answer, spoken as it is written. `lead_in`: a fixed line (the intro) said first,
         while Gemini writes; it can't be interrupted, and Gemini's own "જી." after it is dropped."""
@@ -477,7 +510,10 @@ class LiveCall:
             except Exception as e:
                 await ready.put(e)
 
+        ack = self._ack_now() if timing is not None and not lead_in else None  # (before Gemini's first words)
         writer = asyncio.create_task(write())
+        if ack:
+            await self._say_ack(ack)
 
         def said(text: str) -> None:
             # Into the history the moment it starts playing, so the order is always what was heard

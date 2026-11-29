@@ -158,7 +158,7 @@ def test_a_whole_call_from_hello_to_goodbye(phone):
         time.sleep(0.7)  # (listens until she has finished)
         say(ws, "10 તારીખે RTGS કરી દઈશ")
         events, _ = until(ws, {"text": "તો 10 નવેમ્બરે RTGS, બરાબર ને?"})
-        assert ("agent", "સારું.") in lines(events)  # (later replies keep their acknowledgement)
+        assert ("agent", "સારું.") not in lines(events)  # ("જી." was said the moment the words came)
         time.sleep(0.7)
         say(ws, "હા")
         events, _ = until(ws, {"type": "end"})
@@ -581,7 +581,7 @@ def test_talking_over_her_stops_her_and_gets_an_answer(phone):
         events, _ = until(ws, {"type": "clear"})  # the phone drops the rest of her line
         events, _ = until(ws, {"type": "end"})
         assert ("customer", "મેં તો ગયા અઠવાડિયે પેમેન્ટ કરી દીધું છે") in lines(events)
-        assert ("agent", "અચ્છા.") in lines(events)
+        assert ("agent", "તો UTR નંબર મોકલી દેશો?") in lines(events)  # (after "જી." at once)
 
     # Gemini was told she got cut off, and what the customer actually heard
     agent_line = rec["histories"][1][-2]
@@ -834,7 +834,7 @@ def test_talked_over_she_pauses_at_once_then_stops_for_real_words(phone):
         events, _ = until(ws, {"type": "clear"})
         assert "resume" not in [e["type"] for e in events]
         events, _ = until(ws, {"type": "end"})
-        assert ("agent", "અચ્છા.") in lines(events)
+        assert ("agent", "તો UTR નંબર મોકલી દેશો?") in lines(events)
     agent_line = rec["histories"][1][-2]["text"]
     assert agent_line.endswith("…") and "મોકલશો?" not in agent_line  # cut where it paused
 
@@ -1068,7 +1068,7 @@ def test_call_me_later_is_a_call_back_not_a_hold(phone, monkeypatch):
         until(ws, {"text": "₹1,00,000 બાકી છે, ક્યારે આવશે?"})
         time.sleep(0.6)
         say(ws, "બે મિનિટ પછી ફોન કરો")
-        until(ws, {"text": "સારું, હું બે મિનિટ પછી ફોન કરું છું."})
+        until(ws, {"text": "હું બે મિનિટ પછી ફોન કરું છું."})  # (its "સારું," dropped after "જી.")
         until(ws, {"type": "end"})
     assert len(rec["histories"]) == 2
     asked = rec["histories"][1][-1]["text"]
@@ -1330,3 +1330,42 @@ def test_commit_can_be_turned_off(phone, monkeypatch):
         until(ws, {"text": INTRO})
         ws.close()
     assert rec["stt"].commits == 0
+
+
+def test_ji_is_said_the_moment_their_words_arrive(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", (0.6, "સારું. તો 10 તારીખે, બરાબર ને? <END>")]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        say(ws, "10 તારીખે કરી દઈશ")
+        _, audio = until(ws, {"text": "તો 10 તારીખે, બરાબર ને?"})
+        assert audio > 0
+        events, _ = until(ws, {"type": "end"})
+    reply = client.get(f"/calls/{call_id}").json()["timings"][-1]
+    assert reply["sound"] - reply["transcript"] < 150  # "જી." long before Gemini's 0.6 s
+    assert reply["words"] - reply["transcript"] >= 550
+    said = [h["text"] for h in client.get(f"/calls/{call_id}").json()["transcript"] if h["who"] == "agent"]
+    assert said[-1] == "તો 10 તારીખે, બરાબર ને?"  # (Gemini's "સારું." dropped)
+
+
+def test_no_ack_at_once_when_turned_off(phone, monkeypatch):
+    client, call_id, rec = phone
+    monkeypatch.setenv("ACK_AT_ONCE", "0")
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", "સારું. તો 10 તારીખે, બરાબર ને? <END>"]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        say(ws, "10 તારીખે કરી દઈશ")
+        events, _ = until(ws, {"type": "end"})
+    assert ("agent", "સારું.") in lines(events)
+
+
+def test_ack_at_once_lines_ship_with_the_app():
+    shipped = Path(speech.__file__).parent / "clips"  # (conftest hides it from the other tests)
+    assert set(live.ACK_AT_ONCE) <= set(live.FIXED_LINES)
+    assert all((shipped / f"{speech.clip_key(a)}.wav").exists() for a in live.ACK_AT_ONCE)
