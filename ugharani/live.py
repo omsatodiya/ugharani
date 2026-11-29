@@ -281,6 +281,7 @@ class LiveCall:
         self.commit_stt: Callable[[], Awaitable[None]] | None = None  # set by the caller: LiveSTT.commit
         self._answer_to: TurnTiming | None = None  # the transcript the next reply answers
         self._timing: TurnTiming | None = None  # ...and the reply being said now
+        self._acked = False  # "જી." said at once, and no reply has spoken since
 
     # ---------- speaking ----------
 
@@ -425,7 +426,8 @@ class LiveCall:
         await asyncio.sleep(FILLER_AFTER)
         if self.speaking() or self._paused_at is not None or self._now() - self._filler_at < FILLER_GAP:
             return
-        text = random.choice([f for f in FILLERS if f != self._last_filler] or FILLERS)
+        last = (self._last_filler or "").strip(",. ")  # (not "જી," right after "જી.")
+        text = random.choice([f for f in FILLERS if f.strip(",. ") != last] or FILLERS)
         pcm = speech.cached_pcm(text)
         if pcm is None:  # only ever a cached clip: a filler must be instant
             return
@@ -438,18 +440,17 @@ class LiveCall:
 
     def _ack_now(self) -> tuple[str, bytes] | None:
         """"જી." from its clip as soon as their words arrive, while Gemini writes; Gemini's own
-        opening acknowledgement is then dropped, as after a filler. Not over her own voice, and at
-        most once in FILLER_GAP (a reply restarted by more words doesn't say it twice).
+        opening acknowledgement is then dropped, as after a filler. Not over her own voice, and not
+        again before a reply has said something (a reply restarted by more words doesn't say it
+        twice); a filler still covers a slow Gemini after it (FILLER_AFTER).
         Decided (and the reply marked as acknowledged) before Gemini starts; said by _say_ack."""
-        now = self._now()
-        if (not ack_enabled() or self.speaking() or self._paused_at is not None
-                or now - self._filler_at < FILLER_GAP):
+        if not ack_enabled() or self.speaking() or self._paused_at is not None or self._acked:
             return None
         text = random.choice([a for a in ACK_AT_ONCE if a != self._last_filler] or ACK_AT_ONCE)
         pcm = speech.cached_pcm(text)
         if pcm is None:  # (only ever a clip: it must be instant)
             return None
-        self._last_filler, self._filler_at, self._filled = text, now, True
+        self._last_filler, self._filled, self._acked = text, True, True
         return text, pcm
 
     async def _say_ack(self, ack: tuple[str, bytes]) -> None:
@@ -464,7 +465,7 @@ class LiveCall:
         """Gemini's answer, spoken as it is written. `lead_in`: a fixed line (the intro) said first,
         while Gemini writes; it can't be interrupted, and Gemini's own "જી." after it is dropped."""
         self._turn_spoke = False
-        self._filled = False
+        self._filled = self._acked  # (restarted after "જી.": Gemini's own acknowledgement would repeat it)
         heard_at = self._now()
         timing, self._answer_to = self._answer_to, None
         self._timing = timing
@@ -535,7 +536,7 @@ class LiveCall:
                         log.warning("call: no reply from Gemini by the end of the intro; fixed ask instead")
                         writer.cancel()
                         line = agent.fallback_ask(self.customer)
-                        self._turn_spoke = True
+                        self._turn_spoke, self._acked = True, False
                         said(line)
                         await self.say(line, timing)
                         break
@@ -551,6 +552,7 @@ class LiveCall:
                     log.info("turn: first audio %.2fs after the customer", self._now() - heard_at)
                 if text != lead_in:  # (more speech during the intro still restarts the reply)
                     self._turn_spoke = True
+                    self._acked = False
                 said(text)  # (an interruption trims what wasn't heard)
                 if text == lead_in:
                     self._protected_until = float("inf")  # the intro is said in full
@@ -904,7 +906,7 @@ class LiveCall:
             self._turn.cancel()
 
         async def run():
-            self._turn_spoke = True
+            self._turn_spoke, self._acked = True, False
             self._add("agent", line)
             await self.say(line)
 

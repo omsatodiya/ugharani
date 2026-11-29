@@ -162,13 +162,13 @@ def test_a_whole_call_from_hello_to_goodbye(phone):
         time.sleep(0.7)
         say(ws, "હા")
         events, _ = until(ws, {"type": "end"})
-        assert lines(events)[-2:] == [("agent", "સારું, આભાર રમેશભાઈ."), ("agent", "આવજો.")]
+        assert lines(events)[-2:] == [("agent", "આભાર રમેશભાઈ."), ("agent", "આવજો.")]  # (after "જી.")
 
     call = client.get(f"/calls/{call_id}").json()
     assert call["status"] == "completed" and call["ended_at"]
     assert [t["who"] for t in call["transcript"]] == ["agent", "customer"] * 3 + ["agent"]
     assert call["transcript"][2]["text"] == f"{INTRO} ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?"
-    assert call["transcript"][-1]["text"] == "સારું, આભાર રમેશભાઈ. આવજો."
+    assert call["transcript"][-1]["text"] == "આભાર રમેશભાઈ. આવજો."
     # Gemini saw the whole conversation so far each time
     assert rec["histories"][1][-1] == {"who": "customer", "text": "10 તારીખે RTGS કરી દઈશ"}
     assert "રમેશભાઈ" in rec["keyterms"] and "મનીષભાઈ" in rec["keyterms"]
@@ -1539,3 +1539,39 @@ def test_an_interrupted_reply_stops_fetching_its_unsaid_sentences(phone, monkeyp
         time.sleep(0.3)
         assert seen == {"asked": True, "cancelled": True}  # at once, not at the end of the call
         until(ws, {"type": "end"})
+
+
+def test_a_quick_answer_right_after_her_reply_still_gets_ji_at_once(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", "સારું. શું તારીખ?", (0.6, "બરાબર. આવજો. <END>")]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        say(ws, "હા")
+        until(ws, {"text": "શું તારીખ?"})
+        time.sleep(0.5)  # (well within 4 s of her last "જી.")
+        say(ws, "10 તારીખે")
+        until(ws, {"type": "end"})
+    *_, before, last = client.get(f"/calls/{call_id}").json()["timings"]
+    assert before["sound"] - before["transcript"] < 150 and last["sound"] - last["transcript"] < 150
+    assert last["words"] - last["transcript"] >= 550
+
+
+def test_a_restarted_reply_does_not_say_ji_twice(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", (0.8, "સારું."), (0.5, "બરાબર. આવજો. <END>")]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        say(ws, "10 તારીખે")
+        time.sleep(0.3)
+        say(ws, "RTGS કરી દઈશ")  # (more words before her slow reply said anything)
+        until(ws, {"type": "end"})
+    said = [h["text"] for h in client.get(f"/calls/{call_id}").json()["transcript"] if h["who"] == "agent"]
+    assert said[-1] == "આવજો."  # (Gemini's "બરાબર." dropped: the customer already heard "જી.")
+    timings = client.get(f"/calls/{call_id}").json()["timings"]
+    assert timings[-1]["sound"] - timings[-1]["transcript"] >= 450  # no second "જી.": silent until Gemini
