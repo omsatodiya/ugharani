@@ -305,7 +305,7 @@ class LiveCall:
         self._timeline = [e for e in self._timeline if e["end"] > self._now() - ECHO_WINDOW] + [entry]
         return entry
 
-    def _fetch(self, text: str) -> "Audio":
+    def _fetch(self, text: str, mine: set | None = None) -> "Audio":
         """Start getting `text`'s audio now; its chunks (then None, or an exception) arrive on the queue."""
         out = Audio(cached=speech.cached_pcm(text) is not None)
 
@@ -329,6 +329,8 @@ class LiveCall:
         task = asyncio.create_task(run())
         self._fetches.add(task)
         task.add_done_callback(self._fetches.discard)
+        if mine is not None:  # (the reply's own: cancelled with it)
+            mine.add(task)
         return out
 
     async def _play(self, text: str, out: Audio, timing: TurnTiming | None = None) -> None:
@@ -472,8 +474,9 @@ class LiveCall:
         system, convo = agent.for_gemini(self.settings, self.customer, self.history, self.today, self.last_call,
                                          self.heard_language)
         ready: asyncio.Queue = asyncio.Queue()  # (text, audio queue) in speaking order; None at the end
+        fetching: set[asyncio.Task] = set()  # its sentences' audio being fetched
         if lead_in:
-            ready.put_nowait((lead_in, self._fetch(lead_in)))
+            ready.put_nowait((lead_in, self._fetch(lead_in, fetching)))
 
         async def write():
             """Gemini's reply, cut into segments; each segment's audio is fetched as soon as it exists."""
@@ -492,7 +495,7 @@ class LiveCall:
                         self.flags.append(why)
                         hindi = agent.speaks_hindi(convo) or (self.heard_language or "").startswith("hi")
                         text, hang = guard.instead(self.settings, self.customer, hindi), False
-                        await ready.put((text, self._fetch(text)))
+                        await ready.put((text, self._fetch(text, fetching)))
                         break
                     if after_lead_in:  # "...પોલીપ્લાસ્ટમાંથી. જી. તમારું..." would stutter
                         after_lead_in = False
@@ -506,7 +509,7 @@ class LiveCall:
                     log.info("turn: segment ready %.2fs after the customer: %s", self._now() - heard_at, text[:40])
                     if timing is not None:
                         timing.mark("llm", self._now())
-                    await ready.put((text, self._fetch(text)))
+                    await ready.put((text, self._fetch(text, fetching)))
                 await ready.put(None)
             except Exception as e:
                 await ready.put(e)
@@ -564,6 +567,8 @@ class LiveCall:
         finally:
             filler.cancel()
             writer.cancel()
+            for task in fetching:  # cut off or restarted: its unsaid sentences must not hold up Timbre
+                task.cancel()
             if self._protected_until == float("inf"):  # (stopped during the intro)
                 self._protected_until = self._speaking_until
             if self._cut_unheard is not None:  # interrupted: keep only what the customer heard
@@ -965,7 +970,12 @@ class LiveCall:
 
 
 async def warm_up(settings: dict, customer: dict) -> None:
-    """Synthesise the opening and fixed lines while the phone rings, so answering is instant."""
+    """Synthesise the opening and fixed lines while the phone rings, so answering is instant; and
+    open Timbre's websocket, so her first new sentence doesn't wait for it."""
+    try:
+        await gnani.warm_tts()
+    except Exception as e:  # (SSE covers the call)
+        log.warning("call: Timbre websocket not opened: %r", e)
     for text in [agent.greeting(customer), agent.intro(settings, True), agent.intro(settings, False),
                  guard.instead(settings, customer), guard.instead(settings, customer, True), *FIXED_LINES]:
         try:

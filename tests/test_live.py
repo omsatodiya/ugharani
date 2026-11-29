@@ -1391,3 +1391,151 @@ def test_a_clip_is_sent_without_holding_any_back():
             assert sent == ([320] * 3 if cached else [960])  # (Timbre's: held until the end, it's short)
 
     asyncio.run(run())
+
+
+# ---------- Timbre's realtime websocket ----------
+
+class FakeTimbreSocket:
+    """Answers each request as Timbre does: start, audio chunks, complete (is_final), complete."""
+
+    def __init__(self, chunks=3, fail_on=None):
+        self.inbox: asyncio.Queue = asyncio.Queue()
+        self.close_code = None
+        self.sent: list[str] = []
+        self.chunks, self.fail_on = chunks, fail_on
+
+    async def send(self, raw):
+        text = json.loads(raw)["text"]
+        self.sent.append(text)
+        if text == self.fail_on:
+            await self.inbox.put({"type": "error", "message": "Invalid text"})
+            return
+        await self.inbox.put({"type": "start", "message": "Streaming started"})
+        for i in range(self.chunks):
+            audio = __import__("base64").b64encode(f"{text}:{i};".encode()).decode()
+            await self.inbox.put({"type": "audio", "data": {"chunk_index": i, "audio": audio, "is_final": False}})
+        await self.inbox.put({"type": "complete", "data": {"audio": "", "is_final": True}})
+        await self.inbox.put({"type": "complete", "message": "Streaming completed"})
+
+    async def recv(self):
+        return json.dumps(await self.inbox.get())
+
+    async def close(self):
+        self.close_code = 1000
+
+
+@pytest.fixture
+def timbre_ws(monkeypatch):
+    monkeypatch.setenv("TTS_TRANSPORT", "websocket")
+    monkeypatch.setenv("GNANI_API_KEY", "k")
+    rec = {"sockets": [], "sse": []}
+
+    async def connect(url, **kw):
+        if rec.get("refuse"):
+            raise OSError("no route")
+        sock = FakeTimbreSocket(**rec.get("socket", {}))
+        rec["sockets"].append(sock)
+        return sock
+
+    async def sse(text, voice=None, speed=None):
+        rec["sse"].append(text)
+        yield b"sse:" + text.encode()
+
+    monkeypatch.setattr(gnani.websockets, "connect", connect)
+    monkeypatch.setattr(gnani, "_synthesize_stream", sse)
+    return rec
+
+
+def _say(text):
+    async def go():
+        return b"".join([c async for c in gnani.synthesize_stream(text)])
+    return go()
+
+
+def test_timbre_websocket_is_kept_open_and_skips_the_last_requests_tail(timbre_ws):
+    async def run():
+        await gnani.warm_tts()
+        assert await _say("એક") == b"".join(f"એક:{i};".encode() for i in range(3))
+        assert await _say("બે") == b"".join(f"બે:{i};".encode() for i in range(3))
+        assert len(timbre_ws["sockets"]) == 1 and timbre_ws["sse"] == []
+    asyncio.run(run())
+
+
+def test_a_sentence_given_up_halfway_drops_the_socket_and_sse_covers_while_it_reopens(timbre_ws):
+    async def run():
+        await gnani.warm_tts()
+        gen = gnani.synthesize_stream("એક")
+        await gen.__anext__()
+        await gen.aclose()  # (interrupted)
+        assert await _say("બે") == "sse:બે".encode()  # no waiting for a new socket
+        await gnani._realtime().connect_soon()
+        assert await _say("ત્રણ") == b"".join(f"ત્રણ:{i};".encode() for i in range(3))
+        assert len(timbre_ws["sockets"]) == 2 and timbre_ws["sockets"][0].close_code == 1000
+    asyncio.run(run())
+
+
+def test_a_timbre_websocket_error_before_any_audio_falls_back_to_sse(timbre_ws):
+    timbre_ws["socket"] = {"fail_on": "ખરાબ"}
+
+    async def run():
+        await gnani.warm_tts()
+        assert await _say("ખરાબ") == "sse:ખરાબ".encode()
+        timbre_ws["refuse"] = True
+        assert await _say("ફરી") == "sse:ફરી".encode()  # (reopening failed: SSE still)
+    asyncio.run(run())
+
+
+def test_timbre_over_sse_when_asked(timbre_ws, monkeypatch):
+    monkeypatch.setenv("TTS_TRANSPORT", "sse")
+
+    async def run():
+        await gnani.warm_tts()
+        assert await _say("એક") == "sse:એક".encode()
+        assert timbre_ws["sockets"] == []
+    asyncio.run(run())
+
+
+def test_a_timbre_websocket_that_never_starts_falls_back_to_sse_quickly(timbre_ws, monkeypatch):
+    monkeypatch.setattr(gnani, "TTS_START_TIMEOUT", 0.2)
+    timbre_ws["socket"] = {"chunks": 3}
+
+    async def run():
+        await gnani.warm_tts()
+        sock = timbre_ws["sockets"][0]
+
+        async def silent(raw):  # (takes the request, never answers)
+            sock.sent.append(json.loads(raw)["text"])
+        sock.send = silent
+        t0 = time.monotonic()
+        assert await _say("એક") == "sse:એક".encode()
+        assert time.monotonic() - t0 < 1.0 and not gnani._realtime().ready()
+    asyncio.run(run())
+
+
+def test_an_interrupted_reply_stops_fetching_its_unsaid_sentences(phone, monkeypatch):
+    client, call_id, rec = phone
+    rec["replies"] = ["અચ્છા. આવજો. <END>"]
+    _long_reply(rec)
+    rec["replies"][0] += " બાકીનું પેમેન્ટ ક્યારે થશે?"  # (fetched slowly, after the long line)
+    fake = gnani.synthesize_stream
+    seen = {}
+
+    async def slow_for_the_rest(text):
+        if text.startswith("બાકીનું"):
+            seen["asked"] = True
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                seen["cancelled"] = True
+                raise
+        async for chunk in fake(text):
+            yield chunk
+    monkeypatch.setattr(gnani, "synthesize_stream", slow_for_the_rest)
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        _start_long_reply(ws)
+        ws.send_bytes(b"START")
+        ws.send_bytes("TEXT:મેં તો પેમેન્ટ કરી દીધું છે".encode())
+        until(ws, {"type": "clear"})
+        time.sleep(0.3)
+        assert seen == {"asked": True, "cancelled": True}  # at once, not at the end of the call
+        until(ws, {"type": "end"})

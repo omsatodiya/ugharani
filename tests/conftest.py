@@ -24,6 +24,12 @@ def fresh_gemini_order(monkeypatch):
     monkeypatch.setattr(llm, "_last_winner", None)
 
 
+@pytest.fixture(autouse=True)
+def timbre_over_sse(monkeypatch):
+    """No test opens Timbre's realtime websocket unless it asks for it (TTS_TRANSPORT=websocket)."""
+    monkeypatch.setenv("TTS_TRANSPORT", "sse")
+
+
 TODAY = "2026-11-03"  # a Tuesday early in the month: "10 તારીખે" is within the owner's limits
 
 
