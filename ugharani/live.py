@@ -382,6 +382,14 @@ class LiveCall:
         self._ending = True
         try:
             await self._resume("hanging up")
+            turn = self._turn
+            if turn and not turn.done() and turn is not asyncio.current_task():
+                # (the line dropped mid-reply: the goodbye must be her last words, not the reply's rest)
+                turn.cancel()
+                try:
+                    await turn
+                except asyncio.CancelledError:
+                    pass
             if last_words:
                 await self.say(last_words)
                 self._add("agent", last_words)

@@ -38,6 +38,8 @@ class FakeSTT:
             await self.queue.put({"type": "speech_start"})
         elif pcm.startswith(b"TEXT:"):
             await self.queue.put({"type": "transcript", "text": pcm[5:].decode()})
+        elif pcm == b"DROP":  # Gnani closes the session (a service restart)
+            await self.queue.put(None)
         else:
             self.audio += pcm
 
@@ -1245,3 +1247,19 @@ def test_latency_report():
     assert "NOT met" in out and "slow: call 1 at 9.0s" in out
     assert latency.summary([]) == ["no timed turns"]
     assert latency.pct([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90) == 9
+
+
+def test_a_line_drop_mid_reply_ends_with_the_goodbye_only(phone):
+    client, call_id, rec = phone
+    rec["replies"] = [(0.4, "સારું, આભાર રમેશભાઈ. આવજો.")]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": INTRO})
+        time.sleep(0.3)
+        say(ws, "હા, 10 તારીખે")
+        ws.send_bytes(b"DROP")  # (while Gemini is still writing)
+        events, _ = until(ws, {"type": "end"})
+    said = [t for who, t in lines(events) if who == "agent"]
+    assert said[-1] == live.LINE_DROP_BYE and "આવજો." not in said
+    assert client.get(f"/calls/{call_id}").json()["transcript"][-1]["text"].endswith(live.LINE_DROP_BYE)
