@@ -381,6 +381,44 @@ digits? WER is reported but is not the target; a wrong word that keeps the amoun
 - 4.3 Instant "જી." on the transcript.
 - 4.4 Prebuffer skip for clips; Timbre websocket vs SSE trial.
 
+#### Phase 4 design (agreed before building, 2026-11-29)
+
+Where the time goes today (Nov 3 calls): Gnani waits 500 ms of silence, then transcribes
+(~0.3 s); Gemini's first sentence takes ~0.7-1.2 s; Timbre's first audio ~0.5-1 s. Her first
+sound ("જી.", a clip) waits for Gemini, so it is ~2.2-2.6 s after the customer stops.
+
+- **4.1 Timings** (`live.py`): one record per answered customer turn, in ms from **stopped**
+  (the end of their last loud 20 ms, from our own detector; if it never saw them stop, the
+  transcript's arrival less Gnani's 500 ms, marked `"est": true`):
+  `transcript` (Gnani's words arrive), `sound` (her first audio sent: an ack, a filler or the
+  reply), `llm` (Gemini's first segment ready), `words` (the reply's first real words sent, not
+  an ack), `tts` (Timbre's time to first audio for that segment, 0 for a clip), and `commit`
+  (whether we closed the utterance). Saved as `calls.timings` (JSON); the call page shows the
+  median and the slowest turn; `scripts/latency.py` prints median / 90th / max over the last N
+  calls. The phone adds its 60 ms jitter buffer and the network; `scripts/live_call.py` measures
+  the whole thing from the customer's side.
+- **4.2 `commit`**: Gnani's websocket takes `{"type": "commit"}` to close the open utterance at
+  once. Sent when our detector says the customer stopped (300 ms of quiet) and Gnani has an
+  utterance open (its `speech_start`, no transcript yet), not while she is talking (her echo
+  would decide it) and not during the greeting. Gnani sends no partial words, so "the words look
+  finished" can't be judged first; a sentence cut at a mid-sentence pause comes back as two
+  transcripts, and the reply already restarts on more words before it is spoken (as today with
+  Gnani's own 500 ms). Off with `STT_COMMIT=0`.
+- **4.3 Ack at once**: on a transcript that gets a Gemini reply (not the greeting, the intro,
+  a hold, an echo or a listening noise), "જી." or "હા જી." plays from its bundled clip at once,
+  and Gemini's own opening acknowledgement is dropped (as after a filler today). It counts as a
+  filler, not as the reply having started, so more words from the customer still restart the
+  reply; and there is at most one ack in FILLER_GAP, so a restarted reply doesn't say "જી." twice.
+- **4.4**: a cached clip is sent whole without the 0.4 s hold-back (it can't run dry). One
+  shared HTTP client each for Timbre and Gemini, so a turn doesn't pay a new TLS handshake.
+  Gemini's system prompt stays the same for the whole call (per-turn notes go on the customer's
+  turn); the log shows `cachedContentTokenCount` to see whether implicit caching applies.
+  `scripts/tts_trial.py` times Timbre's first audio over SSE and the websocket on the same
+  sentences; the websocket replaces SSE only if it is clearly faster.
+- **Done when**: 10 scripted calls (`scripts/live_call.py`, real Gnani, Gemini and Timbre) have
+  a median first sound ≤ 1.5 s after the customer stops and no turn over 3 s; and a browser
+  call by a person to confirm it feels right.
+
 ### Phase 5 — `phase-5-storage`
 - 5.1 `store.py`: SQL that runs on SQLite and Postgres; tests on both (Postgres in CI service).
 - 5.2 Neon on Render; seed only an empty database.
