@@ -8,6 +8,8 @@ from collections.abc import AsyncIterator
 
 import httpx
 
+from ugharani import clients
+
 BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 log = logging.getLogger("uvicorn.error")
 
@@ -55,16 +57,16 @@ def fallback_model() -> str:
 
 async def generate(system: str, history: list[dict], schema: dict | None = None, max_tokens: int = 400) -> str:
     body = _body(system, history, schema, max_tokens)
-    async with httpx.AsyncClient(timeout=30) as client:
-        for name in (model(), fallback_model()):
-            try:
-                resp = await client.post(f"{BASE}/{name}:generateContent", params={"key": _key()}, json=body)
-            except httpx.TransportError as e:
-                if name == fallback_model():
-                    raise LLMError(f"{name}: {type(e).__name__}") from None
-                continue
-            if resp.status_code not in (429, 500, 503):  # rate limited or overloaded: try the other
-                break
+    client = clients.shared("gemini")  # (kept open: no new TLS handshake per request)
+    for name in (model(), fallback_model()):
+        try:
+            resp = await client.post(f"{BASE}/{name}:generateContent", params={"key": _key()}, json=body)
+        except httpx.TransportError as e:
+            if name == fallback_model():
+                raise LLMError(f"{name}: {type(e).__name__}") from None
+            continue
+        if resp.status_code not in (429, 500, 503):  # rate limited or overloaded: try the other
+            break
     if resp.status_code != 200:
         raise LLMError(f"HTTP {resp.status_code}: {resp.text[:300]}")
     return _text(resp.json()).strip()
@@ -89,19 +91,27 @@ FIRST_CHUNK_TIMEOUT = 6.0  # a model that hasn't started by then has failed
 
 async def _attempt(name: str, body: dict, out: asyncio.Queue) -> None:
     """Stream one model's reply into `out` as (name, "chunk" | "done" | "error", payload)."""
-    started = False
+    started, usage = False, {}
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=FIRST_CHUNK_TIMEOUT)) as client:
-            async with client.stream("POST", f"{BASE}/{name}:streamGenerateContent",
-                                     params={"key": _key(), "alt": "sse"}, json=body) as resp:
-                if resp.status_code != 200:
-                    detail = (await resp.aread()).decode(errors="replace")[:200]
-                    await out.put((name, "error", LLMError(f"{name}: HTTP {resp.status_code} {detail}")))
-                    return
-                async for line in resp.aiter_lines():
-                    if line.startswith("data:") and (chunk := _text(json.loads(line[5:]))):
-                        started = True
-                        await out.put((name, "chunk", chunk))
+        client = clients.shared("gemini")
+        async with client.stream("POST", f"{BASE}/{name}:streamGenerateContent",
+                                 params={"key": _key(), "alt": "sse"}, json=body,
+                                 timeout=httpx.Timeout(30.0, read=FIRST_CHUNK_TIMEOUT)) as resp:
+            if resp.status_code != 200:
+                detail = (await resp.aread()).decode(errors="replace")[:200]
+                await out.put((name, "error", LLMError(f"{name}: HTTP {resp.status_code} {detail}")))
+                return
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                payload = json.loads(line[5:])
+                usage = payload.get("usageMetadata") or usage
+                if chunk := _text(payload):
+                    started = True
+                    await out.put((name, "chunk", chunk))
+        if usage:  # did Gemini's implicit cache take the system prompt? (Phase 4)
+            log.info("gemini: %s prompt %s tokens, %s from cache", name, usage.get("promptTokenCount"),
+                     usage.get("cachedContentTokenCount", 0))
         await out.put((name, "done", None) if started else (name, "error", LLMError(f"{name}: empty reply")))
     except httpx.TimeoutException:
         what = "stalled mid-reply" if started else f"no reply in {FIRST_CHUNK_TIMEOUT:.0f}s"

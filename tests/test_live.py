@@ -1369,3 +1369,25 @@ def test_ack_at_once_lines_ship_with_the_app():
     shipped = Path(speech.__file__).parent / "clips"  # (conftest hides it from the other tests)
     assert set(live.ACK_AT_ONCE) <= set(live.FIXED_LINES)
     assert all((shipped / f"{speech.clip_key(a)}.wav").exists() for a in live.ACK_AT_ONCE)
+
+
+def test_a_clip_is_sent_without_holding_any_back():
+    async def run():
+        sent = []
+
+        async def audio(pcm):
+            sent.append(len(pcm))
+
+        async def event(_):
+            pass
+        call = live.LiveCall({}, {}, clock.today(), None, audio, event)
+        for cached in (True, False):
+            sent.clear()
+            out = live.Audio(cached=cached)
+            for _ in range(3):
+                out.put_nowait(LOUD * 160)  # 10 ms chunks
+            out.put_nowait(None)
+            await call._play("જી.", out)
+            assert sent == ([320] * 3 if cached else [960])  # (Timbre's: held until the end, it's short)
+
+    asyncio.run(run())

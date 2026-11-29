@@ -15,7 +15,7 @@ from datetime import date
 import httpx
 import websockets
 
-from ugharani import clock
+from ugharani import clients, clock
 from ugharani.config import get_settings, tts_speed
 
 log = logging.getLogger("uvicorn.error")
@@ -160,23 +160,23 @@ async def _synthesize_stream(text: str, voice: str | None, speed: float | None) 
     _spend()
     event = None
     sent = False
-    async with httpx.AsyncClient(timeout=60) as client:
-        async with client.stream("POST", f"{s.gnani_base_url}/api/v1/tts/sse", headers=s.auth_headers,
-                                 json=_tts_body(text, voice, speed)) as resp:
-            if resp.status_code != 200:
-                raise GnaniError(f"HTTP {resp.status_code}: {(await resp.aread()).decode(errors='replace')[:200]}")
-            async for line in resp.aiter_lines():
-                if line.startswith("event:"):
-                    event = line[len("event:"):].strip()
-                elif line.startswith("data:"):
-                    data = json.loads(line[len("data:"):])
-                    if event == "error":
-                        raise GnaniError(f"TTS error: {data}")
-                    if data.get("audio"):
-                        sent = True
-                        yield base64.b64decode(data["audio"])
-                    if event == "complete" or data.get("is_final"):
-                        break
+    client = clients.shared("timbre")  # (kept open: no new TLS handshake per sentence)
+    async with client.stream("POST", f"{s.gnani_base_url}/api/v1/tts/sse", headers=s.auth_headers,
+                             json=_tts_body(text, voice, speed), timeout=60) as resp:
+        if resp.status_code != 200:
+            raise GnaniError(f"HTTP {resp.status_code}: {(await resp.aread()).decode(errors='replace')[:200]}")
+        async for line in resp.aiter_lines():
+            if line.startswith("event:"):
+                event = line[len("event:"):].strip()
+            elif line.startswith("data:"):
+                data = json.loads(line[len("data:"):])
+                if event == "error":
+                    raise GnaniError(f"TTS error: {data}")
+                if data.get("audio"):
+                    sent = True
+                    yield base64.b64decode(data["audio"])
+                if event == "complete" or data.get("is_final"):
+                    break
     if not sent:
         raise GnaniError("TTS returned no audio")
 

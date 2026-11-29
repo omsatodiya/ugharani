@@ -334,8 +334,9 @@ class LiveCall:
     async def _play(self, text: str, out: Audio, timing: TurnTiming | None = None) -> None:
         """Send one segment's audio, holding back PREBUFFER of it first: Timbre's first chunks come in
         bursts, and a phone that has started a word must not run dry before the rest arrives.
+        A clip from disk is all there at once: sent as it comes, with nothing held back.
         `timing`: this segment's words are the answer's first real words, if none were sent yet."""
-        need = PREBUFFER * BYTES_PER_SECOND
+        need = 0 if out.cached else PREBUFFER * BYTES_PER_SECOND
         held: bytearray | None = bytearray()
         entry: dict | None = None
 
