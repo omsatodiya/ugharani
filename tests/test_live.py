@@ -25,6 +25,8 @@ class FakeSTT:
     def __init__(self):
         self.queue = asyncio.Queue()
         self.audio = bytearray()
+        self.commits = 0
+        self.open: str | None = None
 
     async def send(self, pcm):
         if pcm.startswith(b"SAY:"):
@@ -40,8 +42,17 @@ class FakeSTT:
             await self.queue.put({"type": "transcript", "text": pcm[5:].decode()})
         elif pcm == b"DROP":  # Gnani closes the session (a service restart)
             await self.queue.put(None)
+        elif pcm.startswith(b"OPEN:"):  # speech heard, its words sent only on a commit
+            self.open = pcm[5:].decode()
+            await self.queue.put({"type": "speech_start"})
         else:
             self.audio += pcm
+
+    async def commit(self):
+        self.commits += 1
+        if self.open is not None:
+            text, self.open = self.open, None
+            await self.queue.put({"type": "transcript", "text": text})
 
     async def events(self):
         while (event := await self.queue.get()) is not None:
@@ -1263,3 +1274,59 @@ def test_a_line_drop_mid_reply_ends_with_the_goodbye_only(phone):
     said = [t for who, t in lines(events) if who == "agent"]
     assert said[-1] == live.LINE_DROP_BYE and "આવજો." not in said
     assert client.get(f"/calls/{call_id}").json()["transcript"][-1]["text"].endswith(live.LINE_DROP_BYE)
+
+
+def test_their_stop_closes_gnanis_utterance_at_once(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", "સારું. આવજો. <END>"]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        ws.send_bytes("OPEN:10 તારીખે કરી દઈશ".encode())
+        talk(ws, 0.6)
+        hush(ws, 0.4)  # our detector: stopped, so the words are asked for
+        events, _ = until(ws, {"type": "end"})
+        assert ("customer", "10 તારીખે કરી દઈશ") in lines(events)
+    assert rec["stt"].commits == 1
+    reply = client.get(f"/calls/{call_id}").json()["timings"][-1]
+    assert reply["commit"] is True and "est" not in reply
+
+
+def test_commit_only_for_open_words_and_not_over_her_voice():
+    async def run():
+        async def nothing(_):
+            pass
+        call = live.LiveCall({}, {}, clock.today(), None, nothing, nothing)
+        sent = []
+
+        async def commit():
+            sent.append(call._now())
+        call.commit_stt = commit
+        await call._commit()
+        assert sent == []  # Gnani heard no speech: nothing to close
+        call._heard_at = call._now()
+        call._speaking_until = call._now() + 2  # her voice is playing: may be her echo
+        await call._commit()
+        assert sent == []
+        call._paused_at = call._now()  # paused, talked over: her voice is not playing
+        await call._commit()
+        await call._commit()
+        assert len(sent) == 1  # once per utterance
+
+    asyncio.run(run())
+
+
+def test_commit_can_be_turned_off(phone, monkeypatch):
+    client, call_id, rec = phone
+    monkeypatch.setenv("STT_COMMIT", "0")
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        ws.send_bytes(b"START")
+        talk(ws, 0.6)
+        hush(ws, 0.4)
+        say(ws, "હા બોલો")
+        until(ws, {"text": INTRO})
+        ws.close()
+    assert rec["stt"].commits == 0

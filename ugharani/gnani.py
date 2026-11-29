@@ -205,6 +205,14 @@ class LiveSTT:
             frame, self._buf = bytes(self._buf[:FRAME_BYTES]), self._buf[FRAME_BYTES:]
             await self._ws.send(frame)
 
+    async def commit(self) -> None:
+        """Close the open utterance now instead of after Gnani's silence (x-min-silence-ms): its
+        transcript follows at once. A closed session is left to events() to report."""
+        try:
+            await self._ws.send(json.dumps({"type": "commit"}))
+        except websockets.ConnectionClosed:
+            pass
+
     async def events(self) -> AsyncIterator[dict]:
         """speech_start, processing, transcript and error messages, in order. Ends if Gnani closes."""
         try:

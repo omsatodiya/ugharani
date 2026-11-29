@@ -492,6 +492,7 @@ async def live_call(ws: WebSocket, call_id: int) -> None:
         terms = [customer["name"], *(customer.get(k) for k in ("firm", "city", "deals_with")),
                  rules["business_name_spoken"], *gu.PAYMENT_TERMS]
         async with gnani.live_stt([t for t in terms if t]) as stt:
+            session.commit_stt = stt.commit
             async def from_phone():
                 while not session.done.is_set():
                     kind, data = live.browser_message(await ws.receive())

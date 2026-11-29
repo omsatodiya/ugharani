@@ -399,8 +399,8 @@ sound ("જી.", a clip) waits for Gemini, so it is ~2.2-2.6 s after the custom
   the whole thing from the customer's side.
 - **4.2 `commit`**: Gnani's websocket takes `{"type": "commit"}` to close the open utterance at
   once. Sent when our detector says the customer stopped (300 ms of quiet) and Gnani has an
-  utterance open (its `speech_start`, no transcript yet), not while she is talking (her echo
-  would decide it) and not during the greeting. Gnani sends no partial words, so "the words look
+  utterance open (its `speech_start`, no transcript yet), and not while her voice is playing
+  (her echo would decide it). Gnani sends no partial words, so "the words look
   finished" can't be judged first; a sentence cut at a mid-sentence pause comes back as two
   transcripts, and the reply already restarts on more words before it is spoken (as today with
   Gnani's own 500 ms). Off with `STT_COMMIT=0`.

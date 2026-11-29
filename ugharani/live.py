@@ -22,6 +22,7 @@ import asyncio
 import difflib
 import json
 import logging
+import os
 import random
 import re
 import unicodedata
@@ -192,6 +193,11 @@ GNANI_SILENCE = 0.5  # Gnani closes an utterance after this much silence (x-min-
 STOP_SEEN = 3.0      # a "stop" this long before the transcript is still the end of these words
 
 
+def commit_enabled() -> bool:
+    """Close Gnani's utterance when our detector hears them stop (STT_COMMIT=0: wait for Gnani)."""
+    return os.getenv("STT_COMMIT", "1").strip() not in ("0", "false")
+
+
 class TurnTiming:
     """When each stage of one answer happened: the customer stopped, Gnani's words arrived, her
     first sound, Gemini's first segment, her first real words. Saved with the call in ms from stopped."""
@@ -263,6 +269,7 @@ class LiveCall:
         self.timings: list[dict] = []  # per answered turn: TurnTiming.record()
         self._stopped_at: float | None = None  # the end of the customer's last words, by our detector
         self._committed = False  # we closed Gnani's open utterance ourselves (4.2)
+        self.commit_stt: Callable[[], Awaitable[None]] | None = None  # set by the caller: LiveSTT.commit
         self._answer_to: TurnTiming | None = None  # the transcript the next reply answers
         self._timing: TurnTiming | None = None  # ...and the reply being said now
 
@@ -532,7 +539,7 @@ class LiveCall:
             self._again = False
             self._turn = asyncio.create_task(self._reply())
 
-    def _turn_timing(self, event: dict) -> TurnTiming:
+    def _turn_timing(self, event: dict, committed: bool) -> TurnTiming:
         """The timing for answering this transcript: from when our detector heard them stop, or
         (it didn't: still talking, or a split sentence) from Gnani's silence and its own latency."""
         now = self._now()
@@ -540,7 +547,6 @@ class LiveCall:
         if self._voice.active or stopped is None or not now - STOP_SEEN <= stopped <= now:
             stopped, estimated = now - GNANI_SILENCE - (event.get("latency") or 0) / 1000, True
         self._stopped_at = None  # (each stop ends one utterance)
-        committed, self._committed = self._committed, False
         return TurnTiming(stopped, estimated, now, self._started, committed)
 
     def _end_timing(self, timing: TurnTiming | None) -> None:
@@ -575,9 +581,21 @@ class LiveCall:
             now = self._now()
             if change == "stop":
                 self._stopped_at = now - STOP_LAG
+                await self._commit()
             if (change == "start" and self._agent_audible() and self._paused_at is None and not self._ending
                     and now >= self._protected_until and now - self._stretch_start >= ECHO_ONSET):
                 await self._pause()
+
+    async def _commit(self) -> None:
+        """They stopped (our detector, 300 ms of quiet) and Gnani has their words open: ask for the
+        transcript now rather than after its own 500 ms. Not while her voice is playing: what the
+        detector hears then may be her echo. Once per utterance."""
+        if (self.commit_stt is None or not commit_enabled() or self._heard_at is None or self._committed
+                or self._ending or (self._paused_at is None and self.speaking())):
+            return
+        self._committed = True
+        log.info("call: they stopped; closing the utterance")
+        await self.commit_stt()
 
     async def _pause(self) -> None:
         self._paused_at = self._now()
@@ -743,6 +761,7 @@ class LiveCall:
                     await self._duck()  # like a person hesitating when talked over
         elif kind == "transcript":
             started, self._heard_at = self._heard_at, None
+            committed, self._committed = self._committed, False
             if started is None:  # no speech_start seen: judge by now
                 self._lead, self._over_agent = self._left(), self._agent_audible()
             paused = self._paused_at is not None
@@ -787,7 +806,7 @@ class LiveCall:
             self._hold_until = 0.0
             self.heard_language = event.get("detected_language_code")
             self._add("customer", text)
-            self._answer_to = self._turn_timing(event)
+            self._answer_to = self._turn_timing(event, committed)
             await self._send_event({"type": "line", "who": "customer", "text": text})
             if self._stage == "talk" and asks_to_hold(text):
                 log.info("call: asked to hold: %s", text)
