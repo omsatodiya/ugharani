@@ -45,6 +45,7 @@ GREETING_HEARD = 4.0   # once they started saying something, wait this long for 
 GREETING_REPLY = 4.0   # after "હેલો રમેશભાઈ?", how long to wait for their answer
 LEAD_IN_GRACE = 1.5    # Gemini's first words this long after the intro ends at the latest, else a fixed ask
 FILLER_AFTER = 1.6     # reply not started by then: say a filler (the reply's own "જી." usually comes first)
+FILLER_AFTER_HER = 0.8  # ...or, if she was still talking then, this long after she stops
 PREBUFFER = 0.4        # audio held back before a segment starts, so the phone never runs dry mid-word
 NO_REPLY = 8.0         # silence after the agent finishes before "hello?"
 MAX_CALL = 240.0       # then wrap up, whatever is going on
@@ -427,6 +428,10 @@ class LiveCall:
 
     async def _filler_later(self) -> None:
         await asyncio.sleep(FILLER_AFTER)
+        if self.speaking() and self._paused_at is None:
+            # (still finishing her last sentence, which they spoke over: the wait starts when she stops)
+            await self._until_quiet()
+            await asyncio.sleep(FILLER_AFTER_HER)
         if self.speaking() or self._paused_at is not None or self._now() - self._filler_at < FILLER_GAP:
             return
         last = (self._last_filler or "").strip(",. ")  # (not "જી," right after "જી.")

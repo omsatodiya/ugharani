@@ -1582,3 +1582,27 @@ def test_words_said_over_her_are_timed_from_when_she_stops():
     t.stopped, t.over = 12.0, True  # (her audio ended at 12.0)
     t.mark("sound", 12.3)
     assert t.record() == {"at": 12.0, "transcript": 0, "sound": 300, "commit": False, "over": True}
+
+
+def test_a_filler_waits_for_her_to_finish_instead_of_being_skipped(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUDIO_CACHE", str(tmp_path / "tts"))
+    for text in live.FILLERS:
+        speech._save(speech.clip_key(text), LOUD * 1600)
+    monkeypatch.setattr(live, "FILLER_AFTER", 0.05)
+    monkeypatch.setattr(live, "FILLER_AFTER_HER", 0.1)
+
+    async def run():
+        sent = []
+
+        async def audio(pcm):
+            sent.append(call._now())
+
+        async def event(_):
+            pass
+        call = live.LiveCall({}, {}, clock.today(), None, audio, event)
+        call._speaking_until = call._now() + 0.3  # (her last sentence plays for 0.3 s more)
+        t0 = call._now()
+        await call._filler_later()
+        assert len(sent) == 1 and sent[0] - t0 >= 0.39  # after she stops, plus FILLER_AFTER_HER
+
+    asyncio.run(run())
