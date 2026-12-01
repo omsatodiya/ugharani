@@ -249,11 +249,12 @@ def put_customer(name: str, contact: Contact) -> dict:
 
 
 @app.get("/calls")
-def list_calls(limit: int = Query(50, ge=1, le=500)) -> list[dict]:
-    """The call log, newest first: what the agent heard and what it noted."""
+def list_calls(limit: int = Query(50, ge=1, le=500), timed: bool = False) -> list[dict]:
+    """The call log, newest first: what the agent heard and what it noted. `timed`: only calls
+    with answer timings (scripts/latency.py)."""
     conn = db.connect()
     try:
-        return followup.list_calls(conn, limit)
+        return followup.list_calls(conn, limit, timed)
     finally:
         conn.close()
 

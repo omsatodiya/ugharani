@@ -88,9 +88,16 @@ async def main(rounds: int) -> None:
     url = s.gnani_base_url.replace("https://", "wss://").replace("http://", "ws://") + "/api/v1/tts"
     times: dict[str, list[tuple[float, float, float]]] = {"sse": [], "websocket": []}
     connect_times = []
+    stop = False
     for r in range(rounds):
+        if stop:
+            break
         t0 = time.monotonic()
-        realtime = Realtime(await connect(url, s.gnani_api_key))
+        try:
+            realtime = Realtime(await connect(url, s.gnani_api_key))
+        except (websockets.InvalidHandshake, OSError, TimeoutError) as e:
+            print(f"round {r + 1}: websocket could not open ({e!r}); stopping here")
+            break
         connect_times.append(time.monotonic() - t0)
         try:
             for i, text in enumerate(SENTENCES):
@@ -106,9 +113,16 @@ async def main(rounds: int) -> None:
                         got[way] = None
                         if way == "websocket":  # (its tail would be read as the next answer)
                             await realtime.ws.close()
-                            realtime = Realtime(await connect(url, s.gnani_api_key))
+                            try:
+                                realtime = Realtime(await connect(url, s.gnani_api_key))
+                            except (websockets.InvalidHandshake, OSError, TimeoutError) as e:
+                                print(f"round {r + 1}: websocket could not reopen ({e!r}); stopping here")
+                                stop = True
+                                break
                         continue
                     times[way].append(got[way])
+                if stop:
+                    break
                 print(f"round {r + 1}: " + "  ".join(
                     f"{w} first {g[0]:.2f}s done {g[1]:.2f}s ({g[2] / g[1]:.1f}x)" if g else f"{w} failed"
                     for w, g in got.items()) + f"  {text[:30]}")
@@ -123,7 +137,8 @@ async def main(rounds: int) -> None:
         print(f"{way:<10} first audio median {statistics.median(firsts):.2f}s (max {max(firsts):.2f}s); "
               f"speed median {statistics.median(speeds):.1f}x real time (slowest {min(speeds):.1f}x); "
               f"{len(values)} of {rounds * len(SENTENCES)} ok")
-    print(f"websocket connect (once per call): median {statistics.median(connect_times):.2f}s")
+    if connect_times:
+        print(f"websocket connect (once per call): median {statistics.median(connect_times):.2f}s")
 
 
 if __name__ == "__main__":

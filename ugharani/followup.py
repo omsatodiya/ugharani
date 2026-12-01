@@ -179,8 +179,10 @@ def last_call(conn: sqlite3.Connection, customer: str, before: int | None = None
                               (customer, before if before is not None else 2**62)).fetchone())
 
 
-def list_calls(conn: sqlite3.Connection, limit: int = 50) -> list[dict]:
-    return [_call(r) for r in conn.execute("SELECT * FROM calls ORDER BY id DESC LIMIT ?", (limit,))]
+def list_calls(conn: sqlite3.Connection, limit: int = 50, timed: bool = False) -> list[dict]:
+    """Newest first; `timed`: only calls with saved answer timings (live.TurnTiming)."""
+    where = "WHERE timings IS NOT NULL AND timings != '[]' " if timed else ""
+    return [_call(r) for r in conn.execute(f"SELECT * FROM calls {where}ORDER BY id DESC LIMIT ?", (limit,))]
 
 
 def set_status(conn: sqlite3.Connection, call_id: int, status: str) -> None:

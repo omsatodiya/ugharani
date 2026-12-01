@@ -249,6 +249,12 @@ class TurnTiming:
     def mark(self, stage: str, at: float) -> None:
         self.times.setdefault(stage, at)  # (the first time counts)
 
+    def shift_after(self, at: float, by: float) -> None:
+        """Her audio from `at` on was held (paused) for `by` seconds: it plays that much later."""
+        for stage in ("sound", "words"):
+            if self.times.get(stage, at) > at:
+                self.times[stage] += by
+
     def drop_after(self, at: float) -> None:
         """Her audio from `at` on was cleared before it played: forget the times it set."""
         for stage in ("sound", "words"):
@@ -321,6 +327,7 @@ class LiveCall:
         self.commit_stt: Callable[[], Awaitable[None]] | None = None  # set by the caller: LiveSTT.commit
         self._answer_to: TurnTiming | None = None  # the transcript the next reply answers
         self._timing: TurnTiming | None = None  # ...and the reply being said now
+        self._last_saved: tuple[TurnTiming, int] | None = None  # the last timing in self.timings, and where
         self._acked = False  # "જી." said at once, and no reply has spoken since
 
     # ---------- speaking ----------
@@ -646,7 +653,22 @@ class LiveCall:
             self._timing = None
         if timing is not None and "sound" in timing.times:
             self.timings.append(record := timing.record())
+            self._last_saved = (timing, len(self.timings) - 1)  # (its audio may still be playing)
             log.info("turn: timing %s", record)
+
+    def _fix_timings(self, change: Callable[[TurnTiming], None]) -> None:
+        """A pause or an interruption changed when (or whether) audio already sent plays: correct
+        the turn being answered, and the last saved one (its audio may still have been queued)."""
+        if self._timing is not None:
+            change(self._timing)
+        if self._last_saved is not None:
+            timing, i = self._last_saved
+            change(timing)
+            if "sound" in timing.times:
+                self.timings[i] = timing.record()
+            else:  # (none of it played: no answer after all)
+                del self.timings[i]
+                self._last_saved = None
 
     def _start_reply_now(self) -> None:
         if self._turn and not self._turn.done():
@@ -724,6 +746,7 @@ class LiveCall:
         if self._pause_watch and self._pause_watch is not asyncio.current_task():
             self._pause_watch.cancel()
         self._speaking_until = max(self._speaking_until, paused_at) + held
+        self._fix_timings(lambda t: t.shift_after(paused_at, held))
         for e in self._timeline:
             if e["end"] > paused_at:
                 e["end"] += held
@@ -809,6 +832,7 @@ class LiveCall:
     async def _interrupt(self) -> None:
         """Stop talking now: the phone drops what it hasn't played, the reply being said is cancelled."""
         now = self._clock()  # (paused: the phone stopped there)
+        self._fix_timings(lambda t: t.drop_after(now))  # (what was scheduled after that is never heard)
         unheard = self._unheard(now)
         log.info("call: interrupted; not heard: %s", " | ".join(u["text"][:30] for u in unheard))
         await self._send_event({"type": "clear"})
@@ -819,8 +843,6 @@ class LiveCall:
                 self._pause_watch.cancel()
             self._unpaused.set()
         now = self._now()
-        if self._timing is not None:  # (audio scheduled to play later was just dropped: never heard)
-            self._timing.drop_after(now)
         self._ducked = False
         if self._unduck_timer:
             self._unduck_timer.cancel()

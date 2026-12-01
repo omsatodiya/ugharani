@@ -1654,3 +1654,54 @@ def test_calls_can_be_listed_past_the_newest_50(phone):
     client, _, _ = phone
     assert len(client.get("/calls", params={"limit": 500}).json()) >= 1
     assert client.get("/calls", params={"limit": 0}).status_code == 422
+
+
+def _call_for_timings():
+    async def nothing(_):
+        pass
+    return live.LiveCall({}, {}, clock.today(), None, nothing, nothing)
+
+
+def test_an_interruption_while_paused_drops_sound_that_never_played():
+    async def run():
+        call = _call_for_timings()
+        now = call._now()
+        call._timing = live.TurnTiming(now - 1, False, now - 0.5, now - 10, False)
+        call._timing.mark("sound", now + 1.0)  # (queued behind her audio)
+        call._speaking_until = now + 3
+        call._paused_at = now  # (paused, talked over, before it played)
+        await asyncio.sleep(0.05)
+        await call._interrupt()  # (later than the queued sound was due, but it never played)
+        assert "sound" not in call._timing.times
+
+    asyncio.run(run())
+
+
+def test_a_saved_turn_whose_sound_was_cleared_is_removed_and_a_pause_shifts_it():
+    async def run():
+        call = _call_for_timings()
+        now = call._now()
+        t = live.TurnTiming(now - 1, False, now - 0.5, now - 10, False)
+        t.mark("sound", now + 0.5)  # (all sent, still to play)
+        call._end_timing(t)
+        assert len(call.timings) == 1
+        call._speaking_until = now + 2
+        call._paused_at = now
+        await asyncio.sleep(0.05)
+        await call._resume("test")  # (held ~0.05 s: it plays that much later)
+        assert call.timings[0]["sound"] >= 1500 + 40
+        call._paused_at = call._now()
+        await call._interrupt()  # (cleared before it played)
+        assert call.timings == []
+
+    asyncio.run(run())
+
+
+def test_only_timed_calls_can_be_listed(phone):
+    client, call_id, rec = phone
+    assert client.get("/calls", params={"timed": "true"}).json() == []
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"type": "end"})
+    assert [c["id"] for c in client.get("/calls", params={"timed": "true"}).json()] == [call_id]
