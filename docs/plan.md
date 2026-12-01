@@ -1,7 +1,7 @@
 # Plan: a Gujarati pilot that works, on a zero budget
 
-Status: agreed 2026-11-15; Phases 0-3 are merged, Phase 4 is in review (Dec 1). Each phase's
-"Done" note below says what was built and measured.
+Status: agreed 2026-11-15; Phases 0-3 are merged, Phase 4 is in review (Dec 1); Phases 5-7 are
+not started. The "Done" notes below say what was built and measured.
 
 Goal: કાવ્યા calls real Genius Polyplast dealers in Gujarati (Hindi when they speak it), never says
 anything outside the owner's limits, sounds like a person on the phone, and every outcome reaches

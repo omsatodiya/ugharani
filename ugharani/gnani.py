@@ -274,7 +274,12 @@ def _realtime() -> Realtime:
 async def close_tts() -> None:
     """Close this loop's Timbre websocket (the app shutting down)."""
     realtime = _realtimes.pop(asyncio.get_running_loop(), None)
-    if realtime is not None and realtime.ws is not None:
+    if realtime is None:
+        return
+    if realtime._connecting is not None and not realtime._connecting.done():
+        realtime._connecting.cancel()  # (a reopen must not finish after shutdown)
+        await asyncio.gather(realtime._connecting, return_exceptions=True)
+    if realtime.ws is not None:
         await realtime.ws.close()
 
 

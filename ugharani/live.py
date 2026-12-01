@@ -251,6 +251,8 @@ class TurnTiming:
 
     def shift_after(self, at: float, by: float) -> None:
         """Her audio from `at` on was held (paused) for `by` seconds: it plays that much later."""
+        if self.over and self.stopped > at:  # (timed from the end of her audio, which moved too)
+            self.stopped += by
         for stage in ("sound", "words"):
             if self.times.get(stage, at) > at:
                 self.times[stage] += by

@@ -1651,9 +1651,25 @@ def test_a_sound_that_was_cleared_before_it_played_is_not_kept():
 
 
 def test_calls_can_be_listed_past_the_newest_50(phone):
+    from ugharani import db, followup
     client, _, _ = phone
-    assert len(client.get("/calls", params={"limit": 500}).json()) >= 1
+    conn = db.connect()
+    try:
+        for _ in range(55):
+            followup.start_call(conn, "રમેશભાઈ", 100000)
+    finally:
+        conn.close()
+    total = len(client.get("/calls", params={"limit": 500}).json())
+    assert total > 55 and len(client.get("/calls").json()) == 50
     assert client.get("/calls", params={"limit": 0}).status_code == 422
+
+
+def test_a_pause_moves_the_start_of_a_turn_said_over_her():
+    t = live.TurnTiming(stopped=10.0, estimated=False, transcript=10.4, started=0.0, committed=False)
+    t.stopped, t.over = 12.0, True  # (timed from the end of her audio, at 12.0)
+    t.mark("sound", 12.3)
+    t.shift_after(11.0, 2.0)  # (paused at 11.0 for 2 s: her end and the answer both move)
+    assert t.record()["sound"] == 300
 
 
 def _call_for_timings():

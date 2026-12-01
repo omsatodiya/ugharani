@@ -33,6 +33,7 @@ async def lifespan(app: FastAPI):
         finally:
             conn.close()
     yield
+    await asyncio.gather(*_notes_tasks, return_exceptions=True)  # (notes still being written use Gemini)
     await clients.close_all()  # kept-open Gemini and Timbre connections
     await gnani.close_tts()
 

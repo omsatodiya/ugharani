@@ -87,6 +87,7 @@ async def main(rounds: int) -> None:
     s = get_settings()
     url = s.gnani_base_url.replace("https://", "wss://").replace("http://", "ws://") + "/api/v1/tts"
     times: dict[str, list[tuple[float, float, float]]] = {"sse": [], "websocket": []}
+    tried = {"sse": 0, "websocket": 0}
     connect_times = []
     stop = False
     for r in range(rounds):
@@ -104,6 +105,7 @@ async def main(rounds: int) -> None:
                 order = ["sse", "websocket"] if (i + r) % 2 == 0 else ["websocket", "sse"]
                 got = {}
                 for way in order:
+                    tried[way] += 1
                     try:
                         got[way] = await asyncio.wait_for(
                             sse_first(text) if way == "sse" else realtime.first(text), timeout=20)
@@ -136,7 +138,7 @@ async def main(rounds: int) -> None:
         firsts, speeds = [v[0] for v in values], [v[2] / v[1] for v in values]
         print(f"{way:<10} first audio median {statistics.median(firsts):.2f}s (max {max(firsts):.2f}s); "
               f"speed median {statistics.median(speeds):.1f}x real time (slowest {min(speeds):.1f}x); "
-              f"{len(values)} of {rounds * len(SENTENCES)} ok")
+              f"{len(values)} of {tried[way]} ok")
     if connect_times:
         print(f"websocket connect (once per call): median {statistics.median(connect_times):.2f}s")
 
