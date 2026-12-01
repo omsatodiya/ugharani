@@ -140,6 +140,8 @@ goodbye; the transcript is saved when the call ends. `MAX_LIVE_CALLS` (default 2
 uv run python scripts/agent_chat.py --runs 1         # the conversation suite, Gemini only (free): pass/fail
 uv run python scripts/fake_voice_server.py           # phone page with Gnani faked (free): tests the audio path
 uv run python scripts/live_call.py                   # a real call, a 2nd Timbre voice as the customer (credits)
+uv run python scripts/latency.py                     # how fast she answered over the last 10 calls (free; the server must be running)
+uv run python scripts/tts_trial.py                   # Timbre's first audio, SSE against the websocket (credits)
 ```
 
 ## App and deploy

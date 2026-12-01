@@ -10,12 +10,12 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-from ugharani import agent, clock, db, followup, gnani, guard, live, llm, recordings, reminders, speech
+from ugharani import agent, clients, clock, db, followup, gnani, guard, live, llm, recordings, reminders, speech
 from ugharani.extract import ParsedEntry, merge, missing_fields, parse
 from ugharani.lang import gu, gu_prompts
 from ugharani.seed import seed
@@ -33,6 +33,9 @@ async def lifespan(app: FastAPI):
         finally:
             conn.close()
     yield
+    await asyncio.gather(*_notes_tasks, return_exceptions=True)  # (notes still being written use Gemini)
+    await clients.close_all()  # kept-open Gemini and Timbre connections
+    await gnani.close_tts()
 
 
 app = FastAPI(title="Ugharani", lifespan=lifespan)
@@ -247,11 +250,12 @@ def put_customer(name: str, contact: Contact) -> dict:
 
 
 @app.get("/calls")
-def list_calls() -> list[dict]:
-    """The call log, newest first: what the agent heard and what it noted."""
+def list_calls(limit: int = Query(50, ge=1, le=500), timed: bool = False) -> list[dict]:
+    """The call log, newest first: what the agent heard and what it noted. `timed`: only calls
+    with answer timings (scripts/latency.py)."""
     conn = db.connect()
     try:
-        return followup.list_calls(conn)
+        return followup.list_calls(conn, limit, timed)
     finally:
         conn.close()
 
@@ -492,12 +496,13 @@ async def live_call(ws: WebSocket, call_id: int) -> None:
         terms = [customer["name"], *(customer.get(k) for k in ("firm", "city", "deals_with")),
                  rules["business_name_spoken"], *gu.PAYMENT_TERMS]
         async with gnani.live_stt([t for t in terms if t]) as stt:
+            session.commit_stt = getattr(stt, "commit", None)  # (a stand-in STT may have none)
             async def from_phone():
                 while not session.done.is_set():
                     kind, data = live.browser_message(await ws.receive())
                     if kind == "audio":
+                        await stt.send(data)  # (first: a commit from voice() must include this frame)
                         await session.voice(data)  # (pauses her at once if talked over)
-                        await stt.send(data)
                     elif kind in ("hangup", "closed"):
                         session.ended_by = session.ended_by or "customer"
                         session.done.set()
@@ -516,7 +521,8 @@ async def live_call(ws: WebSocket, call_id: int) -> None:
         conn = db.connect()
         try:
             # "failed" only if nothing was said at all; otherwise it's a (short) call worth noting
-            followup.end_live_call(conn, call_id, session.history, ok=bool(session.history), flags=session.flags)
+            followup.end_live_call(conn, call_id, session.history, ok=bool(session.history), flags=session.flags,
+                                   timings=session.timings)
         finally:
             conn.close()
         if any(h["who"] == "customer" for h in session.history):

@@ -425,6 +425,15 @@ function queueItem(q, busy) {
       : el("button", { class: "btn small", onclick: (e) => callNow(q.customer, e.currentTarget) }, icon("phone"), "ફોન કરો"));
 }
 
+// How fast she answered (Phase 4): from the customer stopping to her first sound, per turn.
+function replyTime(timings) {
+  const ms = (timings || []).map((t) => t.sound).filter((v) => typeof v === "number").sort((x, y) => x - y);
+  if (!ms.length) return null;
+  const mid = ms.length % 2 ? ms[(ms.length - 1) / 2] : (ms[ms.length / 2 - 1] + ms[ms.length / 2]) / 2;
+  const s = (v) => (v / 1000).toFixed(1);
+  return `જવાબ ${s(mid)} સે. (ધીમો ${s(ms[ms.length - 1])}) · Reply ${s(mid)} s typical, slowest ${s(ms[ms.length - 1])} s`;
+}
+
 function callItem(c) {
   const live = c.status === "ringing" || c.status === "in_progress";
   const tag = c.outcome ? OUTCOME[c.outcome] : CALL_STATUS[c.status];
@@ -447,6 +456,7 @@ function callItem(c) {
     promise ? el("p", { class: "promise" }, `વાયદો: ${promise}`) : null,
     c.owner_action ? el("p", { class: "action" }, icon("hand"), c.owner_action) : null,
     turns.length ? el("details", {}, el("summary", {}, `વાતચીત · Conversation (${turns.length})`), ...turns) : null,
+    replyTime(c.timings) ? el("p", { class: "note speed" }, replyTime(c.timings)) : null,
   );
 }
 

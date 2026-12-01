@@ -9,13 +9,13 @@ import os
 import unicodedata
 import wave
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import date
 
 import httpx
 import websockets
 
-from ugharani import clock
+from ugharani import clients, clock
 from ugharani.config import get_settings, tts_speed
 
 log = logging.getLogger("uvicorn.error")
@@ -149,10 +149,146 @@ def _tts_lock() -> asyncio.Lock:
 
 
 async def synthesize_stream(text: str, voice: str | None = None, speed: float | None = None) -> AsyncIterator[bytes]:
-    """POST /api/v1/tts/sse and yield raw 16 kHz mono PCM16 chunks as Timbre makes them."""
+    """Yield raw 16 kHz mono PCM16 chunks as Timbre makes them: over the kept-open realtime
+    websocket, or SSE (TTS_TRANSPORT=sse, or while the websocket is down)."""
     async with _tts_lock():
-        async for chunk in _synthesize_stream(text, voice, speed):
-            yield chunk
+        realtime = _realtime() if tts_transport() == "websocket" else None
+        if realtime is not None and realtime.ready():
+            sent = False
+            try:
+                # (aclosing: a sentence given up halfway closes the request now, not at garbage collection)
+                async with aclosing(realtime.stream(text, voice, speed)) as chunks:
+                    async for chunk in chunks:
+                        sent = True
+                        yield chunk
+                return
+            except GnaniError as e:
+                if sent:
+                    raise
+                log.warning("tts: websocket failed (%s); SSE for this sentence", e)
+        elif realtime is not None:
+            log.info("tts: websocket not open; SSE for this sentence")
+            realtime.connect_soon()  # (this sentence over SSE: a sentence never waits for a connect)
+        async with aclosing(_synthesize_stream(text, voice, speed)) as chunks:
+            async for chunk in chunks:
+                yield chunk
+
+
+def tts_transport() -> str:
+    """"websocket" (default: first audio ~0.7 s against ~2.3 s over SSE, measured Nov 29 with
+    scripts/tts_trial.py) or "sse"."""
+    return "sse" if os.getenv("TTS_TRANSPORT", "").strip().lower() == "sse" else "websocket"
+
+
+TTS_START_TIMEOUT = 1.2  # Timbre's "start" comes in ~0.2-0.6 s; none by then: SSE for this sentence
+TTS_CHUNK_TIMEOUT = 5.0  # mid-sentence, a gap this long is a stall
+
+
+class Realtime:
+    """One kept-open Timbre websocket (wss://.../api/v1/tts), one request at a time (the caller
+    holds _tts_lock). Opening it takes ~2 s, so a call opens it while the phone rings
+    (warm_tts); if it is down, connect_soon reopens it in the background and SSE covers meanwhile.
+
+    Each request: send the body; Timbre answers "start", audio chunks, then "complete" twice
+    (is_final, then "Streaming completed"). Anything before this request's "start" is the last
+    request's tail. A request given up halfway (an interruption) drops the socket instead of
+    reading the rest, so the next sentence is never held up by it."""
+
+    def __init__(self):
+        self.ws = None
+        self._connecting: asyncio.Task | None = None
+
+    def ready(self) -> bool:
+        return self.ws is not None and self.ws.close_code is None
+
+    def connect_soon(self) -> asyncio.Task:
+        if self._connecting is None or self._connecting.done():
+            self._connecting = asyncio.create_task(self._connect())
+        return self._connecting
+
+    async def _connect(self) -> None:
+        s = get_settings()
+        url = s.gnani_base_url.replace("https://", "wss://").replace("http://", "ws://") + "/api/v1/tts"
+        t0 = asyncio.get_running_loop().time()
+        try:
+            self.ws = await websockets.connect(url, additional_headers={"X-API-Key-ID": s.gnani_api_key},
+                                               open_timeout=10, max_size=2**22)
+            log.info("tts: websocket open in %.1fs", asyncio.get_running_loop().time() - t0)
+        except (websockets.InvalidStatus, websockets.InvalidHandshake, OSError, TimeoutError) as e:
+            log.warning("tts: websocket connect failed: %s", e)
+
+    def _drop(self) -> None:
+        ws, self.ws = self.ws, None
+        if ws is not None:
+            asyncio.create_task(ws.close())  # (in the background: nothing waits for it)
+
+    async def stream(self, text: str, voice: str | None = None, speed: float | None = None) -> AsyncIterator[bytes]:
+        _spend()
+        done, sent = False, False
+        try:
+            await self.ws.send(json.dumps(_tts_body(text, voice, speed)))
+            started = False
+            start_by = asyncio.get_running_loop().time() + TTS_START_TIMEOUT
+            while True:
+                wait = start_by - asyncio.get_running_loop().time() if not started else TTS_CHUNK_TIMEOUT
+                try:
+                    msg = json.loads(await asyncio.wait_for(self.ws.recv(), timeout=max(0.01, wait)))
+                except TimeoutError:
+                    raise GnaniError("no answer from Timbre's websocket" if not started
+                                     else "Timbre's websocket stalled mid-sentence") from None
+                kind = msg.get("type")
+                if kind == "error" or (msg.get("error") and kind != "audio"):
+                    raise GnaniError(f"TTS error: {msg.get('message') or msg.get('error')}")
+                if not started:
+                    started = kind == "start"
+                    if not started and kind != "complete":  # (a "complete" is the last request's tail)
+                        log.info("tts: websocket sent %s before start", str(msg)[:120])
+                    continue
+                data = msg.get("data") or {}
+                if kind == "audio" and data.get("audio"):
+                    sent = True
+                    yield base64.b64decode(data["audio"])
+                if kind == "complete" or data.get("is_final"):
+                    break
+            done = True
+        except (websockets.ConnectionClosed, ValueError) as e:
+            raise GnaniError(f"TTS websocket: {e!r}") from None
+        finally:
+            if not done:
+                self._drop()  # (an error, or given up halfway: its tail would confuse the next request)
+        if not sent:
+            raise GnaniError("TTS returned no audio")
+
+
+_realtimes: dict[asyncio.AbstractEventLoop, Realtime] = {}
+
+
+def _realtime() -> Realtime:
+    loop = asyncio.get_running_loop()
+    if loop not in _realtimes:
+        _realtimes.clear()  # an old loop (tests) is gone
+        _realtimes[loop] = Realtime()
+    return _realtimes[loop]
+
+
+async def close_tts() -> None:
+    """Close this loop's Timbre websocket (the app shutting down)."""
+    realtime = _realtimes.pop(asyncio.get_running_loop(), None)
+    if realtime is None:
+        return
+    if realtime._connecting is not None and not realtime._connecting.done():
+        realtime._connecting.cancel()  # (a reopen must not finish after shutdown)
+        await asyncio.gather(realtime._connecting, return_exceptions=True)
+    if realtime.ws is not None:
+        await realtime.ws.close()
+
+
+async def warm_tts() -> None:
+    """Open Timbre's websocket now (a call is ringing), so her first new sentence doesn't wait ~2 s."""
+    if tts_transport() == "websocket":
+        realtime = _realtime()
+        if not realtime.ready():
+            await realtime.connect_soon()
 
 
 async def _synthesize_stream(text: str, voice: str | None, speed: float | None) -> AsyncIterator[bytes]:
@@ -160,23 +296,23 @@ async def _synthesize_stream(text: str, voice: str | None, speed: float | None) 
     _spend()
     event = None
     sent = False
-    async with httpx.AsyncClient(timeout=60) as client:
-        async with client.stream("POST", f"{s.gnani_base_url}/api/v1/tts/sse", headers=s.auth_headers,
-                                 json=_tts_body(text, voice, speed)) as resp:
-            if resp.status_code != 200:
-                raise GnaniError(f"HTTP {resp.status_code}: {(await resp.aread()).decode(errors='replace')[:200]}")
-            async for line in resp.aiter_lines():
-                if line.startswith("event:"):
-                    event = line[len("event:"):].strip()
-                elif line.startswith("data:"):
-                    data = json.loads(line[len("data:"):])
-                    if event == "error":
-                        raise GnaniError(f"TTS error: {data}")
-                    if data.get("audio"):
-                        sent = True
-                        yield base64.b64decode(data["audio"])
-                    if event == "complete" or data.get("is_final"):
-                        break
+    client = clients.shared("timbre")  # (kept open: no new TLS handshake per sentence)
+    async with client.stream("POST", f"{s.gnani_base_url}/api/v1/tts/sse", headers=s.auth_headers,
+                             json=_tts_body(text, voice, speed), timeout=60) as resp:
+        if resp.status_code != 200:
+            raise GnaniError(f"HTTP {resp.status_code}: {(await resp.aread()).decode(errors='replace')[:200]}")
+        async for line in resp.aiter_lines():
+            if line.startswith("event:"):
+                event = line[len("event:"):].strip()
+            elif line.startswith("data:"):
+                data = json.loads(line[len("data:"):])
+                if event == "error":
+                    raise GnaniError(f"TTS error: {data}")
+                if data.get("audio"):
+                    sent = True
+                    yield base64.b64decode(data["audio"])
+                if event == "complete" or data.get("is_final"):
+                    break
     if not sent:
         raise GnaniError("TTS returned no audio")
 
@@ -204,6 +340,14 @@ class LiveSTT:
         while len(self._buf) >= FRAME_BYTES:
             frame, self._buf = bytes(self._buf[:FRAME_BYTES]), self._buf[FRAME_BYTES:]
             await self._ws.send(frame)
+
+    async def commit(self) -> None:
+        """Close the open utterance now instead of after Gnani's silence (x-min-silence-ms): its
+        transcript follows at once. A closed session is left to events() to report."""
+        try:
+            await self._ws.send(json.dumps({"type": "commit"}))
+        except websockets.ConnectionClosed:
+            pass
 
     async def events(self) -> AsyncIterator[dict]:
         """speech_start, processing, transcript and error messages, in order. Ends if Gnani closes."""

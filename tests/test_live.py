@@ -25,6 +25,8 @@ class FakeSTT:
     def __init__(self):
         self.queue = asyncio.Queue()
         self.audio = bytearray()
+        self.commits = 0
+        self.open: str | None = None
 
     async def send(self, pcm):
         if pcm.startswith(b"SAY:"):
@@ -38,8 +40,19 @@ class FakeSTT:
             await self.queue.put({"type": "speech_start"})
         elif pcm.startswith(b"TEXT:"):
             await self.queue.put({"type": "transcript", "text": pcm[5:].decode()})
+        elif pcm == b"DROP":  # Gnani closes the session (a service restart)
+            await self.queue.put(None)
+        elif pcm.startswith(b"OPEN:"):  # speech heard, its words sent only on a commit
+            self.open = pcm[5:].decode()
+            await self.queue.put({"type": "speech_start"})
         else:
             self.audio += pcm
+
+    async def commit(self):
+        self.commits += 1
+        if self.open is not None:
+            text, self.open = self.open, None
+            await self.queue.put({"type": "transcript", "text": text})
 
     async def events(self):
         while (event := await self.queue.get()) is not None:
@@ -145,17 +158,17 @@ def test_a_whole_call_from_hello_to_goodbye(phone):
         time.sleep(0.7)  # (listens until she has finished)
         say(ws, "10 તારીખે RTGS કરી દઈશ")
         events, _ = until(ws, {"text": "તો 10 નવેમ્બરે RTGS, બરાબર ને?"})
-        assert ("agent", "સારું.") in lines(events)  # (later replies keep their acknowledgement)
+        assert ("agent", "સારું.") not in lines(events)  # ("જી." was said the moment the words came)
         time.sleep(0.7)
         say(ws, "હા")
         events, _ = until(ws, {"type": "end"})
-        assert lines(events)[-2:] == [("agent", "સારું, આભાર રમેશભાઈ."), ("agent", "આવજો.")]
+        assert lines(events)[-2:] == [("agent", "આભાર રમેશભાઈ."), ("agent", "આવજો.")]  # (after "જી.")
 
     call = client.get(f"/calls/{call_id}").json()
     assert call["status"] == "completed" and call["ended_at"]
     assert [t["who"] for t in call["transcript"]] == ["agent", "customer"] * 3 + ["agent"]
     assert call["transcript"][2]["text"] == f"{INTRO} ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?"
-    assert call["transcript"][-1]["text"] == "સારું, આભાર રમેશભાઈ. આવજો."
+    assert call["transcript"][-1]["text"] == "આભાર રમેશભાઈ. આવજો."
     # Gemini saw the whole conversation so far each time
     assert rec["histories"][1][-1] == {"who": "customer", "text": "10 તારીખે RTGS કરી દઈશ"}
     assert "રમેશભાઈ" in rec["keyterms"] and "મનીષભાઈ" in rec["keyterms"]
@@ -568,7 +581,7 @@ def test_talking_over_her_stops_her_and_gets_an_answer(phone):
         events, _ = until(ws, {"type": "clear"})  # the phone drops the rest of her line
         events, _ = until(ws, {"type": "end"})
         assert ("customer", "મેં તો ગયા અઠવાડિયે પેમેન્ટ કરી દીધું છે") in lines(events)
-        assert ("agent", "અચ્છા.") in lines(events)
+        assert ("agent", "તો UTR નંબર મોકલી દેશો?") in lines(events)  # (after "જી." at once)
 
     # Gemini was told she got cut off, and what the customer actually heard
     agent_line = rec["histories"][1][-2]
@@ -641,6 +654,23 @@ def test_short_phrases_are_echo_only_if_she_said_them_in_that_order():
     assert live.echoes("બોલો છો", said)
     assert live.echoes("જીનિયસ પોલીપ્લાસ્ટ ગોંડલથી બોલું છું", said)
     assert not live.echoes("હા, બોલો ને શું કામ છે", said)
+
+
+def test_her_words_that_come_back_in_latin_letters_are_still_her_echo():
+    assert live.echoes("Hello, સાંભળાય છે?", live.HELLO)  # (an echo loop on a real call, Dec 1)
+    assert live.echoes("Hello, ₹1,20,000 નું પેમેન્ટ બાકી છે", "હેલો, ₹1,20,000 નું પેમેન્ટ બાકી છે, એ ક્યારે મોકલશો?")
+    assert not live.echoes("OK હા", "હા જી. ₹1,20,000 નું પેમેન્ટ બાકી છે.")  # (one word left: not enough)
+    assert not live.echoes("Hello, હું રમેશભાઈ બોલું છું", live.HELLO)
+    said = "હા જી. ₹1,00,000 નું પેમેન્ટ બાકી છે."
+    assert not live.echoes("હા જી RTGS tomorrow", said)  # (their Latin words are kept, and theirs)
+
+
+def test_their_words_merged_into_her_echo_are_not_echo():
+    said = "તમે પેમેન્ટ કરી દીધું છે તો એ ચેકથી કર્યું છે કે RTGS થી, અને કઈ તારીખે?"
+    assert live.echoes("તમે પેમેન્ટ કરી દીધું છે તો ચેક થી કર્યું છે કે RTGS થી અને કઈ તારીખે", said)
+    merged = "તમે પેમેન્ટ કરી દીધું છે તો એ ચેકથી કર્યું છે કે RTGS થી, UTR હું સાંજે મોકલી દઈશ"
+    assert live.similarity(merged, said) >= live.ECHO_SIMILARITY  # (mostly hers...)
+    assert not live.echoes(merged, said)  # (...but with a whole stretch of their words)
 
 
 def test_the_intro_is_never_cut_short(phone):
@@ -821,7 +851,7 @@ def test_talked_over_she_pauses_at_once_then_stops_for_real_words(phone):
         events, _ = until(ws, {"type": "clear"})
         assert "resume" not in [e["type"] for e in events]
         events, _ = until(ws, {"type": "end"})
-        assert ("agent", "અચ્છા.") in lines(events)
+        assert ("agent", "તો UTR નંબર મોકલી દેશો?") in lines(events)
     agent_line = rec["histories"][1][-2]["text"]
     assert agent_line.endswith("…") and "મોકલશો?" not in agent_line  # cut where it paused
 
@@ -1055,7 +1085,7 @@ def test_call_me_later_is_a_call_back_not_a_hold(phone, monkeypatch):
         until(ws, {"text": "₹1,00,000 બાકી છે, ક્યારે આવશે?"})
         time.sleep(0.6)
         say(ws, "બે મિનિટ પછી ફોન કરો")
-        until(ws, {"text": "સારું, હું બે મિનિટ પછી ફોન કરું છું."})
+        until(ws, {"text": "હું બે મિનિટ પછી ફોન કરું છું."})  # (its "સારું," dropped after "જી.")
         until(ws, {"type": "end"})
     assert len(rec["histories"]) == 2
     asked = rec["histories"][1][-1]["text"]
@@ -1180,3 +1210,514 @@ def test_the_public_demo_gets_a_few_calls_a_day_the_owner_always(phone, monkeypa
         with client.websocket_connect(f"/calls/{stranger['id']}/live") as ws:
             ws.receive()
     assert closed.value.code == 4429
+
+
+# ---------- how long she takes to answer (Phase 4) ----------
+
+def test_each_answer_is_timed_and_saved_with_the_call(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", "સારું. આવજો. <END>"]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        talk(ws, 0.6)  # their words, as audio: our detector hears them stop
+        hush(ws, 0.4)
+        ws.send_bytes("TEXT:10 તારીખે કરી દઈશ".encode())
+        until(ws, {"type": "end"})
+    timings = client.get(f"/calls/{call_id}").json()["timings"]
+    assert len(timings) == 2  # the intro answers "હા બોલો", then Gemini's reply
+    intro, reply = timings
+    assert intro["est"] and "llm" in intro  # (no audio from them: estimated from Gnani's silence)
+    assert "est" not in reply and reply["commit"] is False
+    assert 0 <= reply["transcript"] <= reply["sound"] <= reply["words"]
+    assert reply["sound"] <= reply["llm"] + 200 and reply["tts"] >= 0
+    assert reply["at"] > intro["at"]
+    calls = client.get("/calls").json()
+    assert calls[0]["timings"] == timings
+
+
+def test_a_reply_cut_off_before_any_sound_is_not_timed(phone):
+    client, call_id, rec = phone
+    rec["replies"] = [(0.5, "હા જી. શું કહો છો?"), "સારું. આવજો. <END>"]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": INTRO})
+        time.sleep(0.3)
+        say(ws, "એક વાત કહું")  # (more words before her slow reply started)
+        until(ws, {"type": "end"})
+    timings = client.get(f"/calls/{call_id}").json()["timings"]
+    assert len(timings) == 2 and all("sound" in t for t in timings)
+
+
+def test_turn_timing_record():
+    t = live.TurnTiming(stopped=10.0, estimated=False, transcript=10.4, started=2.0, committed=True)
+    t.mark("sound", 10.5)
+    t.mark("sound", 11.0)  # (the first time counts)
+    t.mark("words", 11.2)
+    t.tts = 0.31
+    assert t.record() == {"at": 8.0, "transcript": 400, "sound": 500, "words": 1200, "tts": 310, "commit": True}
+
+
+def test_latency_report():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("latency", Path(__file__).parent.parent / "scripts" / "latency.py")
+    latency = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(latency)
+    calls = [{"id": 1, "timings": [{"at": 5.0, "transcript": 600, "sound": 700, "words": 1500, "commit": True},
+                                   {"at": 9.0, "transcript": 800, "sound": 3400, "est": True}]},
+             {"id": 2, "timings": [{"at": 4.0, "transcript": 500, "sound": 900}]}]
+    out = "\n".join(latency.summary(calls))
+    assert "2 calls, 3 answered turns (1 committed early, 1 with the stop estimated, 0 said over her" in out
+    assert "sound           3    0.90s   3.40s   3.40s" in out
+    assert "NOT met" in out and "slow: call 1 at 9.0s" in out
+    assert latency.summary([]) == ["no timed turns"]
+    assert latency.pct([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90) == 9
+
+
+def test_a_line_drop_mid_reply_ends_with_the_goodbye_only(phone):
+    client, call_id, rec = phone
+    rec["replies"] = [(0.4, "સારું, આભાર રમેશભાઈ. આવજો.")]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": INTRO})
+        time.sleep(0.3)
+        say(ws, "હા, 10 તારીખે")
+        ws.send_bytes(b"DROP")  # (while Gemini is still writing)
+        events, _ = until(ws, {"type": "end"})
+    said = [t for who, t in lines(events) if who == "agent"]
+    assert said[-1] == live.LINE_DROP_BYE and "આવજો." not in said
+    assert client.get(f"/calls/{call_id}").json()["transcript"][-1]["text"].endswith(live.LINE_DROP_BYE)
+
+
+def test_their_stop_closes_gnanis_utterance_at_once(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", "સારું. આવજો. <END>"]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        ws.send_bytes("OPEN:10 તારીખે કરી દઈશ".encode())
+        talk(ws, 0.6)
+        hush(ws, 0.4)  # our detector: stopped, so the words are asked for
+        events, _ = until(ws, {"type": "end"})
+        assert ("customer", "10 તારીખે કરી દઈશ") in lines(events)
+    assert rec["stt"].commits == 1
+    reply = client.get(f"/calls/{call_id}").json()["timings"][-1]
+    assert reply["commit"] is True and "est" not in reply
+
+
+def test_commit_only_for_open_words_and_not_over_her_voice():
+    async def run():
+        async def nothing(_):
+            pass
+        call = live.LiveCall({}, {}, clock.today(), None, nothing, nothing)
+        sent = []
+
+        async def commit():
+            sent.append(call._now())
+        call.commit_stt = commit
+        await call._commit()
+        assert sent == []  # Gnani heard no speech: nothing to close
+        call._heard_at = call._now()
+        call._speaking_until = call._now() + 2  # her voice is playing: may be her echo
+        await call._commit()
+        assert sent == []
+        call._paused_at = call._now()  # paused, talked over: her voice is not playing
+        await call._commit()
+        await call._commit()
+        assert len(sent) == 1  # once per utterance
+
+    asyncio.run(run())
+
+
+def test_commit_can_be_turned_off(phone, monkeypatch):
+    client, call_id, rec = phone
+    monkeypatch.setenv("STT_COMMIT", "0")
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        ws.send_bytes(b"START")
+        talk(ws, 0.6)
+        hush(ws, 0.4)
+        say(ws, "હા બોલો")
+        until(ws, {"text": INTRO})
+        ws.close()
+    assert rec["stt"].commits == 0
+
+
+def test_ji_is_said_the_moment_their_words_arrive(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", (0.6, "સારું. તો 10 તારીખે, બરાબર ને? <END>")]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        say(ws, "10 તારીખે કરી દઈશ")
+        _, audio = until(ws, {"text": "તો 10 તારીખે, બરાબર ને?"})
+        assert audio > 0
+        events, _ = until(ws, {"type": "end"})
+    reply = client.get(f"/calls/{call_id}").json()["timings"][-1]
+    assert reply["sound"] - reply["transcript"] < 150  # "જી." long before Gemini's 0.6 s
+    assert reply["words"] - reply["transcript"] >= 550
+    said = [h["text"] for h in client.get(f"/calls/{call_id}").json()["transcript"] if h["who"] == "agent"]
+    assert said[-1] == "તો 10 તારીખે, બરાબર ને?"  # (Gemini's "સારું." dropped)
+
+
+def test_no_ack_at_once_when_turned_off(phone, monkeypatch):
+    client, call_id, rec = phone
+    monkeypatch.setenv("ACK_AT_ONCE", "0")
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", "સારું. તો 10 તારીખે, બરાબર ને? <END>"]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        say(ws, "10 તારીખે કરી દઈશ")
+        events, _ = until(ws, {"type": "end"})
+    assert ("agent", "સારું.") in lines(events)
+
+
+def test_ack_at_once_lines_ship_with_the_app():
+    shipped = Path(speech.__file__).parent / "clips"  # (conftest hides it from the other tests)
+    assert set(live.ACK_AT_ONCE) <= set(live.FIXED_LINES)
+    assert all((shipped / f"{speech.clip_key(a)}.wav").exists() for a in live.ACK_AT_ONCE)
+
+
+def test_a_clip_is_sent_without_holding_any_back():
+    async def run():
+        sent = []
+
+        async def audio(pcm):
+            sent.append(len(pcm))
+
+        async def event(_):
+            pass
+        call = live.LiveCall({}, {}, clock.today(), None, audio, event)
+        for cached in (True, False):
+            sent.clear()
+            out = live.Audio(cached=cached)
+            for _ in range(3):
+                out.put_nowait(LOUD * 160)  # 10 ms chunks
+            out.put_nowait(None)
+            await call._play("જી.", out)
+            assert sent == ([320] * 3 if cached else [960])  # (Timbre's: held until the end, it's short)
+
+    asyncio.run(run())
+
+
+# ---------- Timbre's realtime websocket ----------
+
+class FakeTimbreSocket:
+    """Answers each request as Timbre does: start, audio chunks, complete (is_final), complete."""
+
+    def __init__(self, chunks=3, fail_on=None):
+        self.inbox: asyncio.Queue = asyncio.Queue()
+        self.close_code = None
+        self.sent: list[str] = []
+        self.chunks, self.fail_on = chunks, fail_on
+
+    async def send(self, raw):
+        text = json.loads(raw)["text"]
+        self.sent.append(text)
+        if text == self.fail_on:
+            await self.inbox.put({"type": "error", "message": "Invalid text"})
+            return
+        await self.inbox.put({"type": "start", "message": "Streaming started"})
+        for i in range(self.chunks):
+            audio = __import__("base64").b64encode(f"{text}:{i};".encode()).decode()
+            await self.inbox.put({"type": "audio", "data": {"chunk_index": i, "audio": audio, "is_final": False}})
+        await self.inbox.put({"type": "complete", "data": {"audio": "", "is_final": True}})
+        await self.inbox.put({"type": "complete", "message": "Streaming completed"})
+
+    async def recv(self):
+        return json.dumps(await self.inbox.get())
+
+    async def close(self):
+        self.close_code = 1000
+
+
+@pytest.fixture
+def timbre_ws(monkeypatch):
+    monkeypatch.setenv("TTS_TRANSPORT", "websocket")
+    monkeypatch.setenv("GNANI_API_KEY", "k")
+    rec = {"sockets": [], "sse": []}
+
+    async def connect(url, **kw):
+        if rec.get("refuse"):
+            raise OSError("no route")
+        sock = FakeTimbreSocket(**rec.get("socket", {}))
+        rec["sockets"].append(sock)
+        return sock
+
+    async def sse(text, voice=None, speed=None):
+        rec["sse"].append(text)
+        yield b"sse:" + text.encode()
+
+    monkeypatch.setattr(gnani.websockets, "connect", connect)
+    monkeypatch.setattr(gnani, "_synthesize_stream", sse)
+    return rec
+
+
+def _say(text):
+    async def go():
+        return b"".join([c async for c in gnani.synthesize_stream(text)])
+    return go()
+
+
+def test_timbre_websocket_is_kept_open_and_skips_the_last_requests_tail(timbre_ws):
+    async def run():
+        await gnani.warm_tts()
+        assert await _say("એક") == b"".join(f"એક:{i};".encode() for i in range(3))
+        assert await _say("બે") == b"".join(f"બે:{i};".encode() for i in range(3))
+        assert len(timbre_ws["sockets"]) == 1 and timbre_ws["sse"] == []
+    asyncio.run(run())
+
+
+def test_a_sentence_given_up_halfway_drops_the_socket_and_sse_covers_while_it_reopens(timbre_ws):
+    async def run():
+        await gnani.warm_tts()
+        gen = gnani.synthesize_stream("એક")
+        await gen.__anext__()
+        await gen.aclose()  # (interrupted)
+        assert await _say("બે") == "sse:બે".encode()  # no waiting for a new socket
+        await gnani._realtime().connect_soon()
+        assert await _say("ત્રણ") == b"".join(f"ત્રણ:{i};".encode() for i in range(3))
+        assert len(timbre_ws["sockets"]) == 2 and timbre_ws["sockets"][0].close_code == 1000
+    asyncio.run(run())
+
+
+def test_a_timbre_websocket_error_before_any_audio_falls_back_to_sse(timbre_ws):
+    timbre_ws["socket"] = {"fail_on": "ખરાબ"}
+
+    async def run():
+        await gnani.warm_tts()
+        assert await _say("ખરાબ") == "sse:ખરાબ".encode()
+        timbre_ws["refuse"] = True
+        assert await _say("ફરી") == "sse:ફરી".encode()  # (reopening failed: SSE still)
+    asyncio.run(run())
+
+
+def test_timbre_over_sse_when_asked(timbre_ws, monkeypatch):
+    monkeypatch.setenv("TTS_TRANSPORT", "sse")
+
+    async def run():
+        await gnani.warm_tts()
+        assert await _say("એક") == "sse:એક".encode()
+        assert timbre_ws["sockets"] == []
+    asyncio.run(run())
+
+
+def test_a_timbre_websocket_that_never_starts_falls_back_to_sse_quickly(timbre_ws, monkeypatch):
+    monkeypatch.setattr(gnani, "TTS_START_TIMEOUT", 0.2)
+    timbre_ws["socket"] = {"chunks": 3}
+
+    async def run():
+        await gnani.warm_tts()
+        sock = timbre_ws["sockets"][0]
+
+        async def silent(raw):  # (takes the request, never answers)
+            sock.sent.append(json.loads(raw)["text"])
+        sock.send = silent
+        t0 = time.monotonic()
+        assert await _say("એક") == "sse:એક".encode()
+        assert time.monotonic() - t0 < 1.0 and not gnani._realtime().ready()
+    asyncio.run(run())
+
+
+def test_an_interrupted_reply_stops_fetching_its_unsaid_sentences(phone, monkeypatch):
+    client, call_id, rec = phone
+    rec["replies"] = ["અચ્છા. આવજો. <END>"]
+    _long_reply(rec)
+    rec["replies"][0] += " બાકીનું પેમેન્ટ ક્યારે થશે?"  # (fetched slowly, after the long line)
+    fake = gnani.synthesize_stream
+    seen = {}
+
+    async def slow_for_the_rest(text):
+        if text.startswith("બાકીનું"):
+            seen["asked"] = True
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                seen["cancelled"] = True
+                raise
+        async for chunk in fake(text):
+            yield chunk
+    monkeypatch.setattr(gnani, "synthesize_stream", slow_for_the_rest)
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        _start_long_reply(ws)
+        ws.send_bytes(b"START")
+        ws.send_bytes("TEXT:મેં તો પેમેન્ટ કરી દીધું છે".encode())
+        until(ws, {"type": "clear"})
+        time.sleep(0.3)
+        assert seen == {"asked": True, "cancelled": True}  # at once, not at the end of the call
+        until(ws, {"type": "end"})
+
+
+def test_a_quick_answer_right_after_her_reply_still_gets_ji_at_once(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", "સારું. શું તારીખ?", (0.6, "બરાબર. આવજો. <END>")]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        say(ws, "હા")
+        until(ws, {"text": "શું તારીખ?"})
+        time.sleep(0.5)  # (well within 4 s of her last "જી.")
+        say(ws, "10 તારીખે")
+        until(ws, {"type": "end"})
+    *_, before, last = client.get(f"/calls/{call_id}").json()["timings"]
+    assert before["sound"] - before["transcript"] < 150 and last["sound"] - last["transcript"] < 150
+    assert last["words"] - last["transcript"] >= 550
+
+
+def test_a_restarted_reply_does_not_say_ji_twice(phone):
+    client, call_id, rec = phone
+    rec["replies"] = ["જી. ₹1,00,000 બાકી છે. પેમેન્ટ ક્યારે આવશે?", (0.8, "સારું."), (0.5, "બરાબર. આવજો. <END>")]
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"text": "પેમેન્ટ ક્યારે આવશે?"})
+        time.sleep(0.7)
+        say(ws, "10 તારીખે")
+        time.sleep(0.3)
+        say(ws, "RTGS કરી દઈશ")  # (more words before her slow reply said anything)
+        until(ws, {"type": "end"})
+    said = [h["text"] for h in client.get(f"/calls/{call_id}").json()["transcript"] if h["who"] == "agent"]
+    assert said[-1] == "આવજો."  # (Gemini's "બરાબર." dropped: the customer already heard "જી.")
+    timings = client.get(f"/calls/{call_id}").json()["timings"]
+    assert timings[-1]["sound"] - timings[-1]["transcript"] >= 450  # no second "જી.": silent until Gemini
+
+
+def test_words_said_over_her_are_timed_from_when_she_stops():
+    t = live.TurnTiming(stopped=10.0, estimated=False, transcript=10.4, started=0.0, committed=False)
+    t.stopped, t.over = 12.0, True  # (her audio ended at 12.0)
+    t.mark("sound", 12.3)
+    assert t.record() == {"at": 12.0, "transcript": 0, "sound": 300, "commit": False, "over": True}
+
+
+def test_a_filler_waits_for_her_to_finish_instead_of_being_skipped(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUDIO_CACHE", str(tmp_path / "tts"))
+    for text in live.FILLERS:
+        speech._save(speech.clip_key(text), LOUD * 1600)
+    monkeypatch.setattr(live, "FILLER_AFTER", 0.05)
+    monkeypatch.setattr(live, "FILLER_AFTER_HER", 0.1)
+
+    async def run():
+        sent = []
+
+        async def audio(pcm):
+            sent.append(call._now())
+
+        async def event(_):
+            pass
+        call = live.LiveCall({}, {}, clock.today(), None, audio, event)
+        call._speaking_until = call._now() + 0.3  # (her last sentence plays for 0.3 s more)
+        t0 = call._now()
+        await call._filler_later()
+        assert len(sent) == 1 and sent[0] - t0 >= 0.39  # after she stops, plus FILLER_AFTER_HER
+
+    asyncio.run(run())
+
+
+def test_a_discarded_transcript_uses_up_its_stop():
+    async def run():
+        async def nothing(_):
+            pass
+        call = live.LiveCall({}, {}, clock.today(), None, nothing, nothing)
+        call._stage = "greeting"  # (no reply is started; only the timing is looked at)
+        call._stopped_at = call._now()
+        await call.heard({"type": "transcript", "text": ""})  # (nothing said: thrown away)
+        await call.heard({"type": "transcript", "text": "હા બોલો"})
+        assert call._answer_to.estimated  # (not timed from the earlier stop)
+
+    asyncio.run(run())
+
+
+def test_a_sound_that_was_cleared_before_it_played_is_not_kept():
+    t = live.TurnTiming(stopped=10.0, estimated=False, transcript=10.4, started=0.0, committed=False)
+    t.mark("sound", 12.0)  # (queued behind her audio)
+    t.mark("words", 12.5)
+    t.tts = 0.3
+    t.drop_after(11.0)  # (interrupted at 11.0: the phone dropped it)
+    assert "sound" not in t.times and "words" not in t.times and t.tts is None
+    t.mark("sound", 11.2)
+    assert t.record()["sound"] == 1200
+
+
+def test_calls_can_be_listed_past_the_newest_50(phone):
+    from ugharani import db, followup
+    client, _, _ = phone
+    conn = db.connect()
+    try:
+        for _ in range(55):
+            followup.start_call(conn, "રમેશભાઈ", 100000)
+    finally:
+        conn.close()
+    total = len(client.get("/calls", params={"limit": 500}).json())
+    assert total > 55 and len(client.get("/calls").json()) == 50
+    assert client.get("/calls", params={"limit": 0}).status_code == 422
+
+
+def test_a_pause_moves_the_start_of_a_turn_said_over_her():
+    t = live.TurnTiming(stopped=10.0, estimated=False, transcript=10.4, started=0.0, committed=False)
+    t.stopped, t.over = 12.0, True  # (timed from the end of her audio, at 12.0)
+    t.mark("sound", 12.3)
+    t.shift_after(11.0, 2.0)  # (paused at 11.0 for 2 s: her end and the answer both move)
+    assert t.record()["sound"] == 300
+
+
+def _call_for_timings():
+    async def nothing(_):
+        pass
+    return live.LiveCall({}, {}, clock.today(), None, nothing, nothing)
+
+
+def test_an_interruption_while_paused_drops_sound_that_never_played():
+    async def run():
+        call = _call_for_timings()
+        now = call._now()
+        call._timing = live.TurnTiming(now - 1, False, now - 0.5, now - 10, False)
+        call._timing.mark("sound", now + 1.0)  # (queued behind her audio)
+        call._speaking_until = now + 3
+        call._paused_at = now  # (paused, talked over, before it played)
+        await asyncio.sleep(0.05)
+        await call._interrupt()  # (later than the queued sound was due, but it never played)
+        assert "sound" not in call._timing.times
+
+    asyncio.run(run())
+
+
+def test_a_saved_turn_whose_sound_was_cleared_is_removed_and_a_pause_shifts_it():
+    async def run():
+        call = _call_for_timings()
+        now = call._now()
+        t = live.TurnTiming(now - 1, False, now - 0.5, now - 10, False)
+        t.mark("sound", now + 0.5)  # (all sent, still to play)
+        call._end_timing(t)
+        assert len(call.timings) == 1
+        call._speaking_until = now + 2
+        call._paused_at = now
+        await asyncio.sleep(0.05)
+        await call._resume("test")  # (held ~0.05 s: it plays that much later)
+        assert call.timings[0]["sound"] >= 1500 + 40
+        call._paused_at = call._now()
+        await call._interrupt()  # (cleared before it played)
+        assert call.timings == []
+
+    asyncio.run(run())
+
+
+def test_only_timed_calls_can_be_listed(phone):
+    client, call_id, rec = phone
+    assert client.get("/calls", params={"timed": "true"}).json() == []
+    with client.websocket_connect(f"/calls/{call_id}/live") as ws:
+        until(ws, {"who": "agent"})
+        say(ws, "હા બોલો")
+        until(ws, {"type": "end"})
+    assert [c["id"] for c in client.get("/calls", params={"timed": "true"}).json()] == [call_id]

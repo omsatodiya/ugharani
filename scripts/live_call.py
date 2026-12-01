@@ -28,7 +28,7 @@ import websockets
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.stdout.reconfigure(encoding="utf-8")
 
-from ugharani import gnani  # noqa: E402
+from ugharani import gnani, speech  # noqa: E402
 
 SERVER = os.getenv("SERVER", "http://localhost:8000")
 CUSTOMER_VOICE = os.getenv("CUSTOMER_VOICE", "Avinash")
@@ -72,7 +72,15 @@ async def customer_audio(text: str, language: str) -> bytes:
         os.environ["TTS_VOICE"] = CUSTOMER_VOICE
         os.environ["LANGUAGE"] = language
         path.write_bytes(b"".join([c async for c in gnani.synthesize_stream(text)]))
-    return path.read_bytes()
+    return await _trimmed(path.read_bytes())
+
+
+async def _trimmed(pcm: bytes) -> bytes:
+    """Without Timbre's silence before and after (0.3-1.1 s): "the customer stopped" is then when
+    their last word ends, as on a real call, not after a stretch of padding."""
+    async def once():
+        yield pcm
+    return b"".join([c async for c in speech.trimmed(once(), max_pause=None)])
 
 
 def at(t: float) -> int:

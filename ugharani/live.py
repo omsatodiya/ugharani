@@ -22,6 +22,7 @@ import asyncio
 import difflib
 import json
 import logging
+import os
 import random
 import re
 import unicodedata
@@ -44,6 +45,7 @@ GREETING_HEARD = 4.0   # once they started saying something, wait this long for 
 GREETING_REPLY = 4.0   # after "હેલો રમેશભાઈ?", how long to wait for their answer
 LEAD_IN_GRACE = 1.5    # Gemini's first words this long after the intro ends at the latest, else a fixed ask
 FILLER_AFTER = 1.6     # reply not started by then: say a filler (the reply's own "જી." usually comes first)
+FILLER_AFTER_HER = 0.8  # ...or, if she was still talking then, this long after she stops
 PREBUFFER = 0.4        # audio held back before a segment starts, so the phone never runs dry mid-word
 NO_REPLY = 8.0         # silence after the agent finishes before "hello?"
 MAX_CALL = 240.0       # then wrap up, whatever is going on
@@ -57,10 +59,15 @@ FILLER_GAP = 4.0       # at most one filler this often
 ANSWER_EARLY = 1.5     # words heard this close to the end of her question are its answer
 ECHO_WINDOW = 15.0     # an overheard transcript is compared with what she said this recently
 ECHO_SIMILARITY = 0.6  # share of its letters lining up with her lines: above this it's her own echo
+ECHO_NEW_RUN = 12      # ...unless this many letters in a row line up with nothing she said (their words)
 RESUME_AFTER = 0.6     # paused, they stopped, and Gnani heard no speech: go on this soon (a cough)
 WORDS_WAIT = 2.0       # paused, they stopped, Gnani heard speech: wait this long for its words
 PAUSE_MAX = 8.0        # paused this long and still talking: they have the floor; she stops
 HOLD_WAIT = 60.0       # "એક મિનિટ": she waits this long in silence before "હેલો?"
+
+# Said the moment their words arrive, before Gemini has written anything (Phase 4): neutral, so
+# they fit any answer ("સારું." or "બરાબર." would agree before she knows what was said).
+ACK_AT_ONCE = ["જી.", "હા જી."]
 
 FIXED_LINES = [*FILLERS, *ACKS, HELLO, HELLO_SHORT, NO_ANSWER_BYE, SORRY, LINE_DROP_BYE, agent.HOLD]
 
@@ -143,15 +150,42 @@ def similarity(heard: str, said: str) -> float:
     return sum(b.size for b in blocks if b.size >= 3) / len(h)
 
 
+# Her words Gnani writes back in Latin letters, as she says them.
+LATIN_AS_SHE_SAYS = {"hello": "હેલો", "hallo": "હેલો", "ok": "ઓકે", "okay": "ઓકે", "sorry": "સોરી",
+                     "payment": "પેમેન્ટ", "cheque": "ચેક", "bank": "બેંક"}
+
+
 def echoes(heard: str, said: str) -> bool:
     """Is `heard` her own voice coming back? Up to 3 words must be her words in that order (short
     phrases like "હા બોલો" share letters with anything); longer ones must line up with her lines."""
     words, her = _words(heard), _words(said)
     if not words:
         return False
+    if any(w in LATIN_AS_SHE_SAYS for w in words):
+        # Gnani writes some of her words in Latin letters ("હેલો" comes back as "Hello"), which
+        # share no letters with hers: read those few as she wrote them. Any other Latin word
+        # ("RTGS tomorrow") stays, and counts as theirs.
+        words = [LATIN_AS_SHE_SAYS.get(w, w) for w in words]
+        heard = " ".join(words)
     if len(words) <= 3:
         return any(her[i:i + len(words)] == words for i in range(len(her) - len(words) + 1))
-    return similarity(heard, said) >= ECHO_SIMILARITY
+    return similarity(heard, said) >= ECHO_SIMILARITY and new_run(heard, said) < ECHO_NEW_RUN
+
+
+def new_run(heard: str, said: str) -> int:
+    """The longest stretch of the heard letters that lines up with nothing she said. Her echo
+    misheard is scattered slips; their words merged into her echo ("...મોકલશો? UTR હું સાંજે
+    મોકલી દઈશ") are a whole new stretch."""
+    h, s = "".join(_words(heard)), "".join(_words(said))
+    covered = [False] * len(h)
+    for b in difflib.SequenceMatcher(None, h, s, autojunk=False).get_matching_blocks():
+        if b.size >= 3:
+            covered[b.a:b.a + b.size] = [True] * b.size
+    longest = run = 0
+    for c in covered:
+        run = 0 if c else run + 1
+        longest = max(longest, run)
+    return longest
 
 
 def said_yes(text: str) -> bool:
@@ -174,6 +208,74 @@ def is_backchannel(text: str) -> bool:
 
 async def _once(pcm: bytes) -> AsyncIterator[bytes]:
     yield pcm
+
+
+class Audio(asyncio.Queue):
+    """One segment's audio as it is fetched: chunks, then None (or an exception)."""
+
+    def __init__(self, cached: bool):
+        super().__init__()
+        self.cached = cached  # a clip on disk: all of it is there at once
+        self.first_audio: float | None = None  # Timbre's time to first audio (0 for a clip)
+
+
+# ---------- how long she takes to answer (Phase 4) ----------
+
+STOP_LAG = vad.STOP_QUIET * vad.WINDOW / BYTES_PER_SECOND  # our detector says "stop" this long after the last word
+GNANI_SILENCE = 0.5  # Gnani closes an utterance after this much silence (x-min-silence-ms)
+STOP_SEEN = 3.0      # a "stop" this long before the transcript is still the end of these words
+
+
+def ack_enabled() -> bool:
+    """Say "જી." the moment their words arrive (ACK_AT_ONCE=0: wait for Gemini's)."""
+    return os.getenv("ACK_AT_ONCE", "1").strip() not in ("0", "false")
+
+
+def commit_enabled() -> bool:
+    """Close Gnani's utterance when our detector hears them stop (STT_COMMIT=0: wait for Gnani)."""
+    return os.getenv("STT_COMMIT", "1").strip() not in ("0", "false")
+
+
+class TurnTiming:
+    """When each stage of one answer happened: the customer stopped, Gnani's words arrived, her
+    first sound, Gemini's first segment, her first real words. Saved with the call in ms from stopped."""
+
+    def __init__(self, stopped: float, estimated: bool, transcript: float, started: float, committed: bool):
+        self.stopped, self.estimated, self.committed, self.started = stopped, estimated, committed, started
+        self.times: dict[str, float] = {"transcript": transcript}
+        self.tts: float | None = None
+        self.over = False  # they spoke over her: timed from the end of her audio
+
+    def mark(self, stage: str, at: float) -> None:
+        self.times.setdefault(stage, at)  # (the first time counts)
+
+    def shift_after(self, at: float, by: float) -> None:
+        """Her audio from `at` on was held (paused) for `by` seconds: it plays that much later."""
+        if self.over and self.stopped > at:  # (timed from the end of her audio, which moved too)
+            self.stopped += by
+        for stage in ("sound", "words"):
+            if self.times.get(stage, at) > at:
+                self.times[stage] += by
+
+    def drop_after(self, at: float) -> None:
+        """Her audio from `at` on was cleared before it played: forget the times it set."""
+        for stage in ("sound", "words"):
+            if self.times.get(stage, at) > at:
+                del self.times[stage]
+        if "words" not in self.times:
+            self.tts = None
+
+    def record(self) -> dict:
+        out = {"at": round(self.stopped - self.started, 1)}
+        out |= {stage: max(0, round((at - self.stopped) * 1000)) for stage, at in self.times.items()}
+        if self.tts is not None:
+            out["tts"] = round(self.tts * 1000)
+        out["commit"] = self.committed
+        if self.estimated:
+            out["est"] = True
+        if self.over:
+            out["over"] = True
+        return out
 
 
 class LiveCall:
@@ -221,6 +323,14 @@ class LiveCall:
         self._cut_unheard: list[dict] | None = None  # set by an interruption for the reply being cut
         self.stt_events: dict[str, int] = {}  # what Gnani sent, counted (logged at the end)
         self.heard_language: str | None = None  # Gnani's language for their latest words, if it says
+        self.timings: list[dict] = []  # per answered turn: TurnTiming.record()
+        self._stopped_at: float | None = None  # the end of the customer's last words, by our detector
+        self._committed = False  # we closed Gnani's open utterance ourselves (4.2)
+        self.commit_stt: Callable[[], Awaitable[None]] | None = None  # set by the caller: LiveSTT.commit
+        self._answer_to: TurnTiming | None = None  # the transcript the next reply answers
+        self._timing: TurnTiming | None = None  # ...and the reply being said now
+        self._last_saved: tuple[TurnTiming, int] | None = None  # the last timing in self.timings, and where
+        self._acked = False  # "જી." said at once, and no reply has spoken since
 
     # ---------- speaking ----------
 
@@ -233,6 +343,8 @@ class LiveCall:
         if len(pcm) % 2:  # never split a sample between two messages
             pcm, self._carry = pcm[:-1], pcm[-1:]
         if pcm:
+            if self._timing is not None:
+                self._timing.mark("sound", max(self._now(), self._speaking_until))  # (when it plays)
             if self._speaking_until < self._now():
                 self._stretch_start = self._now()  # she starts talking after a silence
             self._speaking_until = max(self._now(), self._speaking_until) + len(pcm) / BYTES_PER_SECOND
@@ -243,15 +355,17 @@ class LiveCall:
         self._timeline = [e for e in self._timeline if e["end"] > self._now() - ECHO_WINDOW] + [entry]
         return entry
 
-    def _fetch(self, text: str) -> asyncio.Queue:
+    def _fetch(self, text: str, mine: set | None = None) -> "Audio":
         """Start getting `text`'s audio now; its chunks (then None, or an exception) arrive on the queue."""
-        out: asyncio.Queue = asyncio.Queue()
+        out = Audio(cached=speech.cached_pcm(text) is not None)
 
         async def run():
             t0, first, size = self._now(), None, 0
             try:
                 async for chunk in speech.stream_pcm(text):
-                    first = first or self._now()
+                    if first is None:
+                        first = self._now()
+                        out.first_audio = 0.0 if out.cached else first - t0
                     size += len(chunk)
                     await out.put(chunk)
                 await out.put(None)
@@ -265,12 +379,16 @@ class LiveCall:
         task = asyncio.create_task(run())
         self._fetches.add(task)
         task.add_done_callback(self._fetches.discard)
+        if mine is not None:  # (the reply's own: cancelled with it)
+            mine.add(task)
         return out
 
-    async def _play(self, text: str, out: asyncio.Queue) -> None:
+    async def _play(self, text: str, out: Audio, timing: TurnTiming | None = None) -> None:
         """Send one segment's audio, holding back PREBUFFER of it first: Timbre's first chunks come in
-        bursts, and a phone that has started a word must not run dry before the rest arrives."""
-        need = PREBUFFER * BYTES_PER_SECOND
+        bursts, and a phone that has started a word must not run dry before the rest arrives.
+        A clip from disk is all there at once: sent as it comes, with nothing held back.
+        `timing`: this segment's words are the answer's first real words, if none were sent yet."""
+        need = 0 if out.cached else PREBUFFER * BYTES_PER_SECOND
         held: bytearray | None = bytearray()
         entry: dict | None = None
 
@@ -280,6 +398,9 @@ class LiveCall:
             if entry is None:  # this segment starts playing when the audio before it ends
                 start = max(self._now(), self._speaking_until)
                 entry = self._on_timeline(text, start, start)
+                if timing is not None and "words" not in timing.times:
+                    timing.mark("words", start)
+                    timing.tts = out.first_audio
             await self._audio(pcm)
             entry["end"] = self._speaking_until
 
@@ -300,8 +421,8 @@ class LiveCall:
             await send(bytes(held))
         await self._send_event({"type": "line", "who": "agent", "text": text})
 
-    async def say(self, text: str) -> None:
-        await self._play(text, self._fetch(text))
+    async def say(self, text: str, timing: TurnTiming | None = None) -> None:
+        await self._play(text, self._fetch(text), timing)
 
     def _add(self, who: str, text: str) -> None:
         if self.history and self.history[-1]["who"] == who:
@@ -330,6 +451,14 @@ class LiveCall:
         self._ending = True
         try:
             await self._resume("hanging up")
+            turn = self._turn
+            if turn and not turn.done() and turn is not asyncio.current_task():
+                # (the line dropped mid-reply: the goodbye must be her last words, not the reply's rest)
+                turn.cancel()
+                try:
+                    await turn
+                except asyncio.CancelledError:
+                    pass
             if last_words:
                 await self.say(last_words)
                 self._add("agent", last_words)
@@ -344,9 +473,14 @@ class LiveCall:
 
     async def _filler_later(self) -> None:
         await asyncio.sleep(FILLER_AFTER)
+        if self.speaking() and self._paused_at is None:
+            # (still finishing her last sentence, which they spoke over: the wait starts when she stops)
+            await self._until_quiet()
+            await asyncio.sleep(FILLER_AFTER_HER)
         if self.speaking() or self._paused_at is not None or self._now() - self._filler_at < FILLER_GAP:
             return
-        text = random.choice([f for f in FILLERS if f != self._last_filler] or FILLERS)
+        last = (self._last_filler or "").strip(",. ")  # (not "જી," right after "જી.")
+        text = random.choice([f for f in FILLERS if f.strip(",. ") != last] or FILLERS)
         pcm = speech.cached_pcm(text)
         if pcm is None:  # only ever a cached clip: a filler must be instant
             return
@@ -357,20 +491,49 @@ class LiveCall:
         self._last_filler, self._filler_at, self._filled = text, self._now(), True
         log.info("call: filler %s", text)
 
+    def _ack_now(self) -> tuple[str, bytes] | None:
+        """"જી." from its clip as soon as their words arrive, while Gemini writes; Gemini's own
+        opening acknowledgement is then dropped, as after a filler. Not over her own voice, and not
+        again before a reply has said something (a reply restarted by more words doesn't say it
+        twice); a filler still covers a slow Gemini after it (FILLER_AFTER).
+        Decided (and the reply marked as acknowledged) before Gemini starts; said by _say_ack."""
+        if not ack_enabled() or self.speaking() or self._paused_at is not None or self._acked:
+            return None
+        text = random.choice([a for a in ACK_AT_ONCE if a != self._last_filler] or ACK_AT_ONCE)
+        pcm = speech.cached_pcm(text)
+        if pcm is None:  # (only ever a clip: it must be instant)
+            return None
+        self._last_filler, self._filled, self._acked = text, True, True
+        return text, pcm
+
+    async def _say_ack(self, ack: tuple[str, bytes]) -> None:
+        text, pcm = ack
+        pcm = b"".join([c async for c in speech.trimmed(_once(pcm))])
+        start = max(self._now(), self._speaking_until)
+        await self._audio(pcm)
+        self._on_timeline(text, start, self._speaking_until)  # so its echo is known as hers
+        log.info("call: ack at once %s", text)
+
     async def _reply(self, lead_in: str | None = None) -> None:
         """Gemini's answer, spoken as it is written. `lead_in`: a fixed line (the intro) said first,
         while Gemini writes; it can't be interrupted, and Gemini's own "જી." after it is dropped."""
         self._turn_spoke = False
-        self._filled = False
+        self._filled = self._acked  # (restarted after "જી.": Gemini's own acknowledgement would repeat it)
         heard_at = self._now()
+        timing, self._answer_to = self._answer_to, None
+        if timing is not None and self._speaking_until > timing.stopped:
+            # they spoke while she was still talking: the silence they hear starts when she stops
+            timing.stopped, timing.over = self._speaking_until, True
+        self._timing = timing
         filler = asyncio.create_task(self._filler_later())
         spoken: list[str] = []
         hang = False
         system, convo = agent.for_gemini(self.settings, self.customer, self.history, self.today, self.last_call,
                                          self.heard_language)
         ready: asyncio.Queue = asyncio.Queue()  # (text, audio queue) in speaking order; None at the end
+        fetching: set[asyncio.Task] = set()  # its sentences' audio being fetched
         if lead_in:
-            ready.put_nowait((lead_in, self._fetch(lead_in)))
+            ready.put_nowait((lead_in, self._fetch(lead_in, fetching)))
 
         async def write():
             """Gemini's reply, cut into segments; each segment's audio is fetched as soon as it exists."""
@@ -382,6 +545,8 @@ class LiveCall:
                     hang |= end
                     if not text:
                         continue
+                    if timing is not None:
+                        timing.mark("llm", self._now())  # (Gemini's first segment, said or stopped)
                     if why := guard.problem(text, self.settings, self.customer, convo, self.today):
                         # Outside the owner's limits: never said. A hand-over instead, and the rest
                         # of this reply is dropped (it would follow from what she didn't say).
@@ -389,7 +554,7 @@ class LiveCall:
                         self.flags.append(why)
                         hindi = agent.speaks_hindi(convo) or (self.heard_language or "").startswith("hi")
                         text, hang = guard.instead(self.settings, self.customer, hindi), False
-                        await ready.put((text, self._fetch(text)))
+                        await ready.put((text, self._fetch(text, fetching)))
                         break
                     if after_lead_in:  # "...પોલીપ્લાસ્ટમાંથી. જી. તમારું..." would stutter
                         after_lead_in = False
@@ -401,11 +566,12 @@ class LiveCall:
                             continue  # the filler already acknowledged
                         text = drop_ack(text)
                     log.info("turn: segment ready %.2fs after the customer: %s", self._now() - heard_at, text[:40])
-                    await ready.put((text, self._fetch(text)))
+                    await ready.put((text, self._fetch(text, fetching)))
                 await ready.put(None)
             except Exception as e:
                 await ready.put(e)
 
+        ack = self._ack_now() if timing is not None and not lead_in else None  # (before Gemini's first words)
         writer = asyncio.create_task(write())
 
         def said(text: str) -> None:
@@ -415,6 +581,8 @@ class LiveCall:
             self._add("agent", text)
 
         try:
+            if ack:  # (inside the try: a reply cancelled during it still cleans up)
+                await self._say_ack(ack)
             while True:
                 if lead_in and spoken == [lead_in]:  # Gemini must follow the intro without a gap
                     wait = max(0.1, self._speaking_until - self._now()) + LEAD_IN_GRACE
@@ -424,9 +592,9 @@ class LiveCall:
                         log.warning("call: no reply from Gemini by the end of the intro; fixed ask instead")
                         writer.cancel()
                         line = agent.fallback_ask(self.customer)
-                        self._turn_spoke = True
+                        self._turn_spoke, self._acked = True, False
                         said(line)
-                        await self.say(line)
+                        await self.say(line, timing)
                         break
                 else:
                     item = await ready.get()
@@ -440,10 +608,11 @@ class LiveCall:
                     log.info("turn: first audio %.2fs after the customer", self._now() - heard_at)
                 if text != lead_in:  # (more speech during the intro still restarts the reply)
                     self._turn_spoke = True
+                    self._acked = False
                 said(text)  # (an interruption trims what wasn't heard)
                 if text == lead_in:
                     self._protected_until = float("inf")  # the intro is said in full
-                await self._play(text, audio)
+                await self._play(text, audio, timing if text not in ACKS else None)
                 if text == lead_in:
                     self._protected_until = self._speaking_until
         except (llm.LLMError, gnani.GnaniError) as e:
@@ -451,21 +620,57 @@ class LiveCall:
             filler.cancel()
             if spoken in ([], [lead_in]):  # Gemini said nothing: a fixed line keeps the call going
                 line = agent.fallback_ask(self.customer) if lead_in else SORRY
+                self._acked = False
                 said(line)
-                await self.say(line)
+                await self.say(line, timing)
         finally:
             filler.cancel()
             writer.cancel()
+            for task in fetching:  # cut off or restarted: its unsaid sentences must not hold up Timbre
+                task.cancel()
             if self._protected_until == float("inf"):  # (stopped during the intro)
                 self._protected_until = self._speaking_until
             if self._cut_unheard is not None:  # interrupted: keep only what the customer heard
                 self._trim_agent(self._cut_unheard)
                 self._cut_unheard = None
+            self._end_timing(timing)
         if hang:
             await self.hang_up("agent")
         elif self._again:
             self._again = False
             self._turn = asyncio.create_task(self._reply())
+
+    def _turn_timing(self, event: dict, committed: bool, stopped: float | None) -> TurnTiming:
+        """The timing for answering this transcript: from when our detector heard them stop, or
+        (it didn't: still talking, or a split sentence) from Gnani's silence and its own latency."""
+        now, estimated = self._now(), False
+        if self._voice.active or stopped is None or not now - STOP_SEEN <= stopped <= now:
+            stopped, estimated = now - GNANI_SILENCE - (event.get("latency") or 0) / 1000, True
+        return TurnTiming(stopped, estimated, now, self._started, committed)
+
+    def _end_timing(self, timing: TurnTiming | None) -> None:
+        """Keep an answer's timing once she said something; a reply cut off before any sound
+        (they went on talking) was no answer."""
+        if self._timing is timing:
+            self._timing = None
+        if timing is not None and "sound" in timing.times:
+            self.timings.append(record := timing.record())
+            self._last_saved = (timing, len(self.timings) - 1)  # (its audio may still be playing)
+            log.info("turn: timing %s", record)
+
+    def _fix_timings(self, change: Callable[[TurnTiming], None]) -> None:
+        """A pause or an interruption changed when (or whether) audio already sent plays: correct
+        the turn being answered, and the last saved one (its audio may still have been queued)."""
+        if self._timing is not None:
+            change(self._timing)
+        if self._last_saved is not None:
+            timing, i = self._last_saved
+            change(timing)
+            if "sound" in timing.times:
+                self.timings[i] = timing.record()
+            else:  # (none of it played: no answer after all)
+                del self.timings[i]
+                self._last_saved = None
 
     def _start_reply_now(self) -> None:
         if self._turn and not self._turn.done():
@@ -488,9 +693,23 @@ class LiveCall:
         playing = self._paused_at is None and self.speaking()
         for change in self._voice.feed(pcm, echo=self._now() - self._stretch_start if playing else None):
             now = self._now()
+            if change == "stop":
+                self._stopped_at = now - STOP_LAG
+                await self._commit()
             if (change == "start" and self._agent_audible() and self._paused_at is None and not self._ending
                     and now >= self._protected_until and now - self._stretch_start >= ECHO_ONSET):
                 await self._pause()
+
+    async def _commit(self) -> None:
+        """They stopped (our detector, 300 ms of quiet) and Gnani has their words open: ask for the
+        transcript now rather than after its own 500 ms. Not while her voice is playing: what the
+        detector hears then may be her echo. Once per utterance."""
+        if (self.commit_stt is None or not commit_enabled() or self._heard_at is None or self._committed
+                or self._ending or (self._paused_at is None and self.speaking())):
+            return
+        self._committed = True
+        log.info("call: they stopped; closing the utterance")
+        await self.commit_stt()
 
     async def _pause(self) -> None:
         self._paused_at = self._now()
@@ -529,6 +748,7 @@ class LiveCall:
         if self._pause_watch and self._pause_watch is not asyncio.current_task():
             self._pause_watch.cancel()
         self._speaking_until = max(self._speaking_until, paused_at) + held
+        self._fix_timings(lambda t: t.shift_after(paused_at, held))
         for e in self._timeline:
             if e["end"] > paused_at:
                 e["end"] += held
@@ -614,6 +834,7 @@ class LiveCall:
     async def _interrupt(self) -> None:
         """Stop talking now: the phone drops what it hasn't played, the reply being said is cancelled."""
         now = self._clock()  # (paused: the phone stopped there)
+        self._fix_timings(lambda t: t.drop_after(now))  # (what was scheduled after that is never heard)
         unheard = self._unheard(now)
         log.info("call: interrupted; not heard: %s", " | ".join(u["text"][:30] for u in unheard))
         await self._send_event({"type": "clear"})
@@ -656,6 +877,8 @@ class LiveCall:
                     await self._duck()  # like a person hesitating when talked over
         elif kind == "transcript":
             started, self._heard_at = self._heard_at, None
+            committed, self._committed = self._committed, False
+            stopped_at, self._stopped_at = self._stopped_at, None  # (each transcript ends one utterance)
             if started is None:  # no speech_start seen: judge by now
                 self._lead, self._over_agent = self._left(), self._agent_audible()
             paused = self._paused_at is not None
@@ -700,9 +923,11 @@ class LiveCall:
             self._hold_until = 0.0
             self.heard_language = event.get("detected_language_code")
             self._add("customer", text)
+            self._answer_to = self._turn_timing(event, committed, stopped_at)
             await self._send_event({"type": "line", "who": "customer", "text": text})
             if self._stage == "talk" and asks_to_hold(text):
                 log.info("call: asked to hold: %s", text)
+                self._answer_to = None  # (a fixed line, not an answer to time)
                 self._hold_until = self._now() + HOLD_WAIT
                 self._start_fixed_reply(agent.HOLD)  # at once, from a clip: no need to ask Gemini
                 return
@@ -740,6 +965,8 @@ class LiveCall:
             self._add("agent", HELLO_SHORT)
             answered = await self._wait_for_customer(GREETING_REPLY + self._speaking_until - self._now())
         last = self.history[-1]["text"] if answered else ""
+        if not answered:
+            self._answer_to = None
         self._stage = "talk"
         self._last_heard = self._now()
         self._turn = asyncio.create_task(self._reply(lead_in=agent.intro(self.settings, said_yes(last))))
@@ -752,7 +979,7 @@ class LiveCall:
             self._turn.cancel()
 
         async def run():
-            self._turn_spoke = True
+            self._turn_spoke, self._acked = True, False
             self._add("agent", line)
             await self.say(line)
 
@@ -818,7 +1045,12 @@ class LiveCall:
 
 
 async def warm_up(settings: dict, customer: dict) -> None:
-    """Synthesise the opening and fixed lines while the phone rings, so answering is instant."""
+    """Synthesise the opening and fixed lines while the phone rings, so answering is instant; and
+    open Timbre's websocket, so her first new sentence doesn't wait for it."""
+    try:
+        await gnani.warm_tts()
+    except Exception as e:  # (SSE covers the call)
+        log.warning("call: Timbre websocket not opened: %r", e)
     for text in [agent.greeting(customer), agent.intro(settings, True), agent.intro(settings, False),
                  guard.instead(settings, customer), guard.instead(settings, customer, True), *FIXED_LINES]:
         try:
