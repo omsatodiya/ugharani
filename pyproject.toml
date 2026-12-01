@@ -10,7 +10,7 @@ dependencies = [
     "httpx>=0.27",
     "python-dotenv>=1.0",
     "python-multipart>=0.0.32",
-    "websockets>=13",
+    "websockets>=14",  # (the asyncio client, which takes additional_headers, is the default from 14)
 ]
 
 [build-system]

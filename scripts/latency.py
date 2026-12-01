@@ -60,7 +60,7 @@ def main() -> None:
     ap.add_argument("--calls", type=int, default=10, help="the last N calls with timings")
     ap.add_argument("--since", type=int, default=0, help="only calls with an id above this")
     args = ap.parse_args()
-    calls = httpx.get(f"{args.server.rstrip('/')}/calls", timeout=30).json()
+    calls = httpx.get(f"{args.server.rstrip('/')}/calls", params={"limit": 500}, timeout=30).json()
     calls = [c for c in calls if c.get("timings") and c["id"] > args.since][:args.calls]
     print("\n".join(summary(calls)))
 

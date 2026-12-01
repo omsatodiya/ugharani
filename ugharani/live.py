@@ -150,18 +150,23 @@ def similarity(heard: str, said: str) -> float:
     return sum(b.size for b in blocks if b.size >= 3) / len(h)
 
 
+# Her words Gnani writes back in Latin letters, as she says them.
+LATIN_AS_SHE_SAYS = {"hello": "હેલો", "hallo": "હેલો", "ok": "ઓકે", "okay": "ઓકે", "sorry": "સોરી",
+                     "payment": "પેમેન્ટ", "cheque": "ચેક", "bank": "બેંક"}
+
+
 def echoes(heard: str, said: str) -> bool:
     """Is `heard` her own voice coming back? Up to 3 words must be her words in that order (short
     phrases like "હા બોલો" share letters with anything); longer ones must line up with her lines."""
     words, her = _words(heard), _words(said)
     if not words:
         return False
-    native = [w for w in words if not (w.isascii() and w.isalpha())]
-    if len(native) >= 2 and len(native) < len(words):
+    if any(w in LATIN_AS_SHE_SAYS for w in words):
         # Gnani writes some of her words in Latin letters ("હેલો" comes back as "Hello"), which
-        # share no letters with hers: compare the rest. (At least two words, so a lone "હા" left
-        # over from "OK હા" is never taken for her echo.)
-        words, heard = native, " ".join(native)
+        # share no letters with hers: read those few as she wrote them. Any other Latin word
+        # ("RTGS tomorrow") stays, and counts as theirs.
+        words = [LATIN_AS_SHE_SAYS.get(w, w) for w in words]
+        heard = " ".join(words)
     if len(words) <= 3:
         return any(her[i:i + len(words)] == words for i in range(len(her) - len(words) + 1))
     return similarity(heard, said) >= ECHO_SIMILARITY and new_run(heard, said) < ECHO_NEW_RUN
@@ -243,6 +248,14 @@ class TurnTiming:
 
     def mark(self, stage: str, at: float) -> None:
         self.times.setdefault(stage, at)  # (the first time counts)
+
+    def drop_after(self, at: float) -> None:
+        """Her audio from `at` on was cleared before it played: forget the times it set."""
+        for stage in ("sound", "words"):
+            if self.times.get(stage, at) > at:
+                del self.times[stage]
+        if "words" not in self.times:
+            self.tts = None
 
     def record(self) -> dict:
         out = {"at": round(self.stopped - self.started, 1)}
@@ -551,8 +564,6 @@ class LiveCall:
 
         ack = self._ack_now() if timing is not None and not lead_in else None  # (before Gemini's first words)
         writer = asyncio.create_task(write())
-        if ack:
-            await self._say_ack(ack)
 
         def said(text: str) -> None:
             # Into the history the moment it starts playing, so the order is always what was heard
@@ -561,6 +572,8 @@ class LiveCall:
             self._add("agent", text)
 
         try:
+            if ack:  # (inside the try: a reply cancelled during it still cleans up)
+                await self._say_ack(ack)
             while True:
                 if lead_in and spoken == [lead_in]:  # Gemini must follow the intro without a gap
                     wait = max(0.1, self._speaking_until - self._now()) + LEAD_IN_GRACE
@@ -598,6 +611,7 @@ class LiveCall:
             filler.cancel()
             if spoken in ([], [lead_in]):  # Gemini said nothing: a fixed line keeps the call going
                 line = agent.fallback_ask(self.customer) if lead_in else SORRY
+                self._acked = False
                 said(line)
                 await self.say(line, timing)
         finally:
@@ -805,6 +819,8 @@ class LiveCall:
                 self._pause_watch.cancel()
             self._unpaused.set()
         now = self._now()
+        if self._timing is not None:  # (audio scheduled to play later was just dropped: never heard)
+            self._timing.drop_after(now)
         self._ducked = False
         if self._unduck_timer:
             self._unduck_timer.cancel()

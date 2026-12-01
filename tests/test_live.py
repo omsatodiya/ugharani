@@ -661,6 +661,8 @@ def test_her_words_that_come_back_in_latin_letters_are_still_her_echo():
     assert live.echoes("Hello, ₹1,20,000 નું પેમેન્ટ બાકી છે", "હેલો, ₹1,20,000 નું પેમેન્ટ બાકી છે, એ ક્યારે મોકલશો?")
     assert not live.echoes("OK હા", "હા જી. ₹1,20,000 નું પેમેન્ટ બાકી છે.")  # (one word left: not enough)
     assert not live.echoes("Hello, હું રમેશભાઈ બોલું છું", live.HELLO)
+    said = "હા જી. ₹1,00,000 નું પેમેન્ટ બાકી છે."
+    assert not live.echoes("હા જી RTGS tomorrow", said)  # (their Latin words are kept, and theirs)
 
 
 def test_their_words_merged_into_her_echo_are_not_echo():
@@ -1635,3 +1637,20 @@ def test_a_discarded_transcript_uses_up_its_stop():
         assert call._answer_to.estimated  # (not timed from the earlier stop)
 
     asyncio.run(run())
+
+
+def test_a_sound_that_was_cleared_before_it_played_is_not_kept():
+    t = live.TurnTiming(stopped=10.0, estimated=False, transcript=10.4, started=0.0, committed=False)
+    t.mark("sound", 12.0)  # (queued behind her audio)
+    t.mark("words", 12.5)
+    t.tts = 0.3
+    t.drop_after(11.0)  # (interrupted at 11.0: the phone dropped it)
+    assert "sound" not in t.times and "words" not in t.times and t.tts is None
+    t.mark("sound", 11.2)
+    assert t.record()["sound"] == 1200
+
+
+def test_calls_can_be_listed_past_the_newest_50(phone):
+    client, _, _ = phone
+    assert len(client.get("/calls", params={"limit": 500}).json()) >= 1
+    assert client.get("/calls", params={"limit": 0}).status_code == 422

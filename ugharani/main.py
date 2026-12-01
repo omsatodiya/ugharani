@@ -10,7 +10,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
@@ -249,11 +249,11 @@ def put_customer(name: str, contact: Contact) -> dict:
 
 
 @app.get("/calls")
-def list_calls() -> list[dict]:
+def list_calls(limit: int = Query(50, ge=1, le=500)) -> list[dict]:
     """The call log, newest first: what the agent heard and what it noted."""
     conn = db.connect()
     try:
-        return followup.list_calls(conn)
+        return followup.list_calls(conn, limit)
     finally:
         conn.close()
 
