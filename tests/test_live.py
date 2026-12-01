@@ -1253,7 +1253,7 @@ def test_latency_report():
                                    {"at": 9.0, "transcript": 800, "sound": 3400, "est": True}]},
              {"id": 2, "timings": [{"at": 4.0, "transcript": 500, "sound": 900}]}]
     out = "\n".join(latency.summary(calls))
-    assert "2 calls, 3 answered turns (1 committed early, 1 with the stop estimated)" in out
+    assert "2 calls, 3 answered turns (1 committed early, 1 with the stop estimated, 0 said over her" in out
     assert "sound           3    0.90s   3.40s   3.40s" in out
     assert "NOT met" in out and "slow: call 1 at 9.0s" in out
     assert latency.summary([]) == ["no timed turns"]
@@ -1575,3 +1575,10 @@ def test_a_restarted_reply_does_not_say_ji_twice(phone):
     assert said[-1] == "આવજો."  # (Gemini's "બરાબર." dropped: the customer already heard "જી.")
     timings = client.get(f"/calls/{call_id}").json()["timings"]
     assert timings[-1]["sound"] - timings[-1]["transcript"] >= 450  # no second "જી.": silent until Gemini
+
+
+def test_words_said_over_her_are_timed_from_when_she_stops():
+    t = live.TurnTiming(stopped=10.0, estimated=False, transcript=10.4, started=0.0, committed=False)
+    t.stopped, t.over = 12.0, True  # (her audio ended at 12.0)
+    t.mark("sound", 12.3)
+    assert t.record() == {"at": 12.0, "transcript": 0, "sound": 300, "commit": False, "over": True}

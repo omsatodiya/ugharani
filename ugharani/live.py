@@ -215,18 +215,21 @@ class TurnTiming:
         self.stopped, self.estimated, self.committed, self.started = stopped, estimated, committed, started
         self.times: dict[str, float] = {"transcript": transcript}
         self.tts: float | None = None
+        self.over = False  # they spoke over her: timed from the end of her audio
 
     def mark(self, stage: str, at: float) -> None:
         self.times.setdefault(stage, at)  # (the first time counts)
 
     def record(self) -> dict:
         out = {"at": round(self.stopped - self.started, 1)}
-        out |= {stage: round((at - self.stopped) * 1000) for stage, at in self.times.items()}
+        out |= {stage: max(0, round((at - self.stopped) * 1000)) for stage, at in self.times.items()}
         if self.tts is not None:
             out["tts"] = round(self.tts * 1000)
         out["commit"] = self.committed
         if self.estimated:
             out["est"] = True
+        if self.over:
+            out["over"] = True
         return out
 
 
@@ -468,6 +471,9 @@ class LiveCall:
         self._filled = self._acked  # (restarted after "જી.": Gemini's own acknowledgement would repeat it)
         heard_at = self._now()
         timing, self._answer_to = self._answer_to, None
+        if timing is not None and self._speaking_until > timing.stopped:
+            # they spoke while she was still talking: the silence they hear starts when she stops
+            timing.stopped, timing.over = self._speaking_until, True
         self._timing = timing
         filler = asyncio.create_task(self._filler_later())
         spoken: list[str] = []

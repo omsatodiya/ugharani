@@ -35,7 +35,8 @@ def summary(calls: list[dict]) -> list[str]:
         return ["no timed turns"]
     out = [f"{len(calls)} calls, {len(turns)} answered turns "
            f"({sum(bool(t.get('commit')) for t in turns)} committed early, "
-           f"{sum(bool(t.get('est')) for t in turns)} with the stop estimated)", "",
+           f"{sum(bool(t.get('est')) for t in turns)} with the stop estimated, "
+           f"{sum(bool(t.get('over')) for t in turns)} said over her and timed from her end)", "",
            f"{'stage':<11}{'turns':>6}{'median':>9}{'p90':>8}{'max':>8}"]
     for stage in STAGES:
         values = [t[stage] for t in turns if isinstance(t.get(stage), int)]

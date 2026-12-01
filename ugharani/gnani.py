@@ -180,7 +180,7 @@ def tts_transport() -> str:
     return "sse" if os.getenv("TTS_TRANSPORT", "").strip().lower() == "sse" else "websocket"
 
 
-TTS_START_TIMEOUT = 2.5  # Timbre's "start" comes in ~0.2-0.6 s; none by then: SSE for this sentence
+TTS_START_TIMEOUT = 1.2  # Timbre's "start" comes in ~0.2-0.6 s; none by then: SSE for this sentence
 TTS_CHUNK_TIMEOUT = 5.0  # mid-sentence, a gap this long is a stall
 
 
