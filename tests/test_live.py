@@ -656,6 +656,13 @@ def test_short_phrases_are_echo_only_if_she_said_them_in_that_order():
     assert not live.echoes("હા, બોલો ને શું કામ છે", said)
 
 
+def test_her_words_that_come_back_in_latin_letters_are_still_her_echo():
+    assert live.echoes("Hello, સાંભળાય છે?", live.HELLO)  # (an echo loop on a real call, Dec 1)
+    assert live.echoes("Hello, ₹1,20,000 નું પેમેન્ટ બાકી છે", "હેલો, ₹1,20,000 નું પેમેન્ટ બાકી છે, એ ક્યારે મોકલશો?")
+    assert not live.echoes("OK હા", "હા જી. ₹1,20,000 નું પેમેન્ટ બાકી છે.")  # (one word left: not enough)
+    assert not live.echoes("Hello, હું રમેશભાઈ બોલું છું", live.HELLO)
+
+
 def test_the_intro_is_never_cut_short(phone):
     """Who she is is said in full; words said over it are answered after it."""
     client, call_id, rec = phone

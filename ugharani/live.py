@@ -155,6 +155,12 @@ def echoes(heard: str, said: str) -> bool:
     words, her = _words(heard), _words(said)
     if not words:
         return False
+    native = [w for w in words if not (w.isascii() and w.isalpha())]
+    if len(native) >= 2 and len(native) < len(words):
+        # Gnani writes some of her words in Latin letters ("હેલો" comes back as "Hello"), which
+        # share no letters with hers: compare the rest. (At least two words, so a lone "હા" left
+        # over from "OK હા" is never taken for her echo.)
+        words, heard = native, " ".join(native)
     if len(words) <= 3:
         return any(her[i:i + len(words)] == words for i in range(len(her) - len(words) + 1))
     return similarity(heard, said) >= ECHO_SIMILARITY
