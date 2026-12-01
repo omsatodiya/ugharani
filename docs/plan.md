@@ -418,6 +418,11 @@ sound ("જી.", a clip) waits for Gemini, so it is ~2.2-2.6 s after the custom
 - **Done when**: 10 scripted calls (`scripts/live_call.py`, real Gnani, Gemini and Timbre) have
   a median first sound ≤ 1.5 s after the customer stops and no turn over 3 s; and a browser
   call by a person to confirm it feels right.
+- **Done (Dec 1)**: 10 scripted real calls, 44 answered turns: first sound median 0.67 s,
+  slowest 1.89 s (was 2.3-2.5 s); real words median 1.47 s. Timbre's websocket replaced SSE
+  (first audio 0.41 s against 1.48 s), with SSE as the fallback. Five call bugs found on the way
+  and fixed (docs/live-calls.md, "Faster replies"). Gemini's implicit cache took nothing. Still
+  to do: a browser call by a person.
 
 ### Phase 5 — `phase-5-storage`
 - 5.1 `store.py`: SQL that runs on SQLite and Postgres; tests on both (Postgres in CI service).
