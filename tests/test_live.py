@@ -663,6 +663,14 @@ def test_her_words_that_come_back_in_latin_letters_are_still_her_echo():
     assert not live.echoes("Hello, હું રમેશભાઈ બોલું છું", live.HELLO)
 
 
+def test_their_words_merged_into_her_echo_are_not_echo():
+    said = "તમે પેમેન્ટ કરી દીધું છે તો એ ચેકથી કર્યું છે કે RTGS થી, અને કઈ તારીખે?"
+    assert live.echoes("તમે પેમેન્ટ કરી દીધું છે તો ચેક થી કર્યું છે કે RTGS થી અને કઈ તારીખે", said)
+    merged = "તમે પેમેન્ટ કરી દીધું છે તો એ ચેકથી કર્યું છે કે RTGS થી, UTR હું સાંજે મોકલી દઈશ"
+    assert live.similarity(merged, said) >= live.ECHO_SIMILARITY  # (mostly hers...)
+    assert not live.echoes(merged, said)  # (...but with a whole stretch of their words)
+
+
 def test_the_intro_is_never_cut_short(phone):
     """Who she is is said in full; words said over it are answered after it."""
     client, call_id, rec = phone

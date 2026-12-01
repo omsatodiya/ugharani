@@ -59,6 +59,7 @@ FILLER_GAP = 4.0       # at most one filler this often
 ANSWER_EARLY = 1.5     # words heard this close to the end of her question are its answer
 ECHO_WINDOW = 15.0     # an overheard transcript is compared with what she said this recently
 ECHO_SIMILARITY = 0.6  # share of its letters lining up with her lines: above this it's her own echo
+ECHO_NEW_RUN = 12      # ...unless this many letters in a row line up with nothing she said (their words)
 RESUME_AFTER = 0.6     # paused, they stopped, and Gnani heard no speech: go on this soon (a cough)
 WORDS_WAIT = 2.0       # paused, they stopped, Gnani heard speech: wait this long for its words
 PAUSE_MAX = 8.0        # paused this long and still talking: they have the floor; she stops
@@ -163,7 +164,23 @@ def echoes(heard: str, said: str) -> bool:
         words, heard = native, " ".join(native)
     if len(words) <= 3:
         return any(her[i:i + len(words)] == words for i in range(len(her) - len(words) + 1))
-    return similarity(heard, said) >= ECHO_SIMILARITY
+    return similarity(heard, said) >= ECHO_SIMILARITY and new_run(heard, said) < ECHO_NEW_RUN
+
+
+def new_run(heard: str, said: str) -> int:
+    """The longest stretch of the heard letters that lines up with nothing she said. Her echo
+    misheard is scattered slips; their words merged into her echo ("...મોકલશો? UTR હું સાંજે
+    મોકલી દઈશ") are a whole new stretch."""
+    h, s = "".join(_words(heard)), "".join(_words(said))
+    covered = [False] * len(h)
+    for b in difflib.SequenceMatcher(None, h, s, autojunk=False).get_matching_blocks():
+        if b.size >= 3:
+            covered[b.a:b.a + b.size] = [True] * b.size
+    longest = run = 0
+    for c in covered:
+        run = 0 if c else run + 1
+        longest = max(longest, run)
+    return longest
 
 
 def said_yes(text: str) -> bool:
