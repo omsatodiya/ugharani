@@ -1621,3 +1621,17 @@ def test_a_filler_waits_for_her_to_finish_instead_of_being_skipped(tmp_path, mon
         assert len(sent) == 1 and sent[0] - t0 >= 0.39  # after she stops, plus FILLER_AFTER_HER
 
     asyncio.run(run())
+
+
+def test_a_discarded_transcript_uses_up_its_stop():
+    async def run():
+        async def nothing(_):
+            pass
+        call = live.LiveCall({}, {}, clock.today(), None, nothing, nothing)
+        call._stage = "greeting"  # (no reply is started; only the timing is looked at)
+        call._stopped_at = call._now()
+        await call.heard({"type": "transcript", "text": ""})  # (nothing said: thrown away)
+        await call.heard({"type": "transcript", "text": "હા બોલો"})
+        assert call._answer_to.estimated  # (not timed from the earlier stop)
+
+    asyncio.run(run())

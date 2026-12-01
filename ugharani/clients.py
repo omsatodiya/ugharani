@@ -19,3 +19,10 @@ def shared(name: str) -> httpx.AsyncClient:
             del _clients[key]  # (an old test loop is gone)
         _clients[(loop, name)] = httpx.AsyncClient(timeout=30)
     return _clients[(loop, name)]
+
+
+async def close_all() -> None:
+    """Close this loop's clients (the app shutting down)."""
+    loop = asyncio.get_running_loop()
+    for key in [k for k in _clients if k[0] is loop]:
+        await _clients.pop(key).aclose()

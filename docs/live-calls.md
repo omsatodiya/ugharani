@@ -226,16 +226,16 @@ Exit codes: 0 all pass, 1 a failure, 2 cut off (no failure, but some calls didn'
 ## Faster replies (Phase 4, Nov 29 - Dec 1)
 
 Before: her first sound came **2.3-2.5 s** after the customer stopped (Nov 3 and the Nov 29
-baseline call), all of it waiting: Gnani's 500 ms of silence and its transcription (~0.9 s), then
-Gemini's first sentence (~1 s), then Timbre's first audio over SSE (~1.5-2.3 s for a new sentence;
-"જી." was a clip but only played once Gemini had written it).
+baseline call): Gnani's 500 ms of silence and its transcription (~0.9 s), then Gemini's first
+sentence (~1 s, often "જી.", a clip, which played as soon as Gemini wrote it). Her first real
+words waited longer still: Timbre's first audio over SSE took ~1.5-2.3 s for a new sentence.
 
 | Change | What it does | Measured |
 |---|---|---|
-| Timings on every call | Each answered turn saved with the call (`calls.timings`), in ms from the customer stopping: `transcript`, `sound` (her first audio), `llm`, `words` (first real words), `tts`. The call log shows the typical and slowest reply; `scripts/latency.py` summarises the last calls | - |
+| Timings on every call | Each answered turn saved with the call (`calls.timings`), in ms from the customer stopping: `transcript`, `sound` (her first audio), `llm`, `words` (first real words); and `tts`, a duration: Timbre's own time to first audio for those words. The call log shows the typical and slowest reply; `scripts/latency.py` summarises the last calls | - |
 | `commit` to Gnani | When our detector hears them stop (300 ms of quiet) and Gnani has their words open, `{"type": "commit"}` closes the utterance at once; not while her voice plays. `STT_COMMIT=0` turns it off | transcript ~0.75 s after speech ends instead of ~0.9 s (12 sessions). Lowering Gnani's own silence to 300 ms instead split a sentence at a pause |
 | "જી." at once | On a transcript that gets a Gemini reply, "જી." or "હા જી." plays from its clip right away; Gemini's own opening acknowledgement is dropped. Once per answer: a reply restarted before it spoke doesn't say it twice. `ACK_AT_ONCE=0` turns it off | her first sound ~0.7 s after they stop |
-| Timbre's websocket | One kept-open `wss://.../api/v1/tts` (opened while the phone rings, ~1.3-2 s), one request at a time. No `start` within 1.2 s, or the socket down: that sentence goes over SSE (and the socket reopens in the background), so a sentence never waits for it. A sentence given up halfway drops the socket instead of reading its tail. `TTS_TRANSPORT=sse` turns it off | first audio 0.41 s against 1.48 s over SSE, 3.2x real time against 1.2x (`scripts/tts_trial.py`, 12 sentences each way) |
+| Timbre's websocket | One kept-open `wss://.../api/v1/tts` (opened while the phone rings, ~1.3-2 s), one request at a time. Socket down: that sentence goes over SSE at once, and the socket reopens in the background. No `start` within 1.2 s: that sentence goes over SSE, so it waits at most 1.2 s for the websocket. A sentence given up halfway drops the socket instead of reading its tail. `TTS_TRANSPORT=sse` turns it off | first audio 0.41 s against 1.48 s over SSE, 3.2x real time against 1.2x (`scripts/tts_trial.py`, 12 sentences each way) |
 | Kept-open HTTP | One `httpx` client each for Gemini and Timbre SSE (`ugharani/clients.py`): no new TLS handshake per turn | - |
 | No hold-back for clips | A clip from disk is sent as it is read; the 0.4 s hold-back is only for Timbre's stream | - |
 | Gemini's cache | The system prompt is the same all call (per-turn notes go on the customer's turn); the log shows `cachedContentTokenCount` | 0 of ~2,000 prompt tokens cached on `gemini-3.5-flash-lite`: implicit caching doesn't apply at this size. Nothing gained, nothing to change |
@@ -263,7 +263,8 @@ so 9 counted, 44 answered turns):
 | Gemini's first sentence | 1.82 s | 2.45 s | 3.46 s |
 | Her first real words | 1.47 s | 2.86 s | 4.79 s |
 
-The target (median first sound <= 1.5 s, no turn over 3 s) is met. 16 of the 44 turns were said
+The target (her first sound: median <= 1.5 s, and no turn over 3 s) is met. Her first real words
+are slower (slowest 4.79 s) when Gemini is slow; the filler fills that wait. 16 of the 44 turns were said
 over her (the interrupt and Hindi scripts talk over her on purpose); those are timed from when
 her audio ended, which is when the silence they hear begins. The phone adds its 60 ms jitter
 buffer and the network to every number here.

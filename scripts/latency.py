@@ -4,7 +4,8 @@
 
 Reads the timings saved with each call (live.TurnTiming), in ms from the customer stopping:
 transcript (Gnani's words arrive), sound (her first audio: an ack, a filler or the reply), llm
-(Gemini's first segment), words (her first real words), tts (Timbre's first audio for them).
+(Gemini's first segment), words (her first real words); and tts, a duration, not from the stop:
+Timbre's own time to first audio for those words (0 for a clip). Needs the server running.
 The phone adds its ~60 ms jitter buffer and the network on top. Costs nothing.
 
 Phase 4 target: median `sound` <= 1.5 s, and no turn over 3 s.
@@ -59,7 +60,7 @@ def main() -> None:
     ap.add_argument("--calls", type=int, default=10, help="the last N calls with timings")
     ap.add_argument("--since", type=int, default=0, help="only calls with an id above this")
     args = ap.parse_args()
-    calls = httpx.get(f"{args.server}/calls", timeout=30).json()
+    calls = httpx.get(f"{args.server.rstrip('/')}/calls", timeout=30).json()
     calls = [c for c in calls if c.get("timings") and c["id"] > args.since][:args.calls]
     print("\n".join(summary(calls)))
 

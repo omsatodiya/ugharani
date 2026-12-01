@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-from ugharani import agent, clock, db, followup, gnani, guard, live, llm, recordings, reminders, speech
+from ugharani import agent, clients, clock, db, followup, gnani, guard, live, llm, recordings, reminders, speech
 from ugharani.extract import ParsedEntry, merge, missing_fields, parse
 from ugharani.lang import gu, gu_prompts
 from ugharani.seed import seed
@@ -33,6 +33,8 @@ async def lifespan(app: FastAPI):
         finally:
             conn.close()
     yield
+    await clients.close_all()  # kept-open Gemini and Timbre connections
+    await gnani.close_tts()
 
 
 app = FastAPI(title="Ugharani", lifespan=lifespan)
@@ -492,13 +494,13 @@ async def live_call(ws: WebSocket, call_id: int) -> None:
         terms = [customer["name"], *(customer.get(k) for k in ("firm", "city", "deals_with")),
                  rules["business_name_spoken"], *gu.PAYMENT_TERMS]
         async with gnani.live_stt([t for t in terms if t]) as stt:
-            session.commit_stt = stt.commit
+            session.commit_stt = getattr(stt, "commit", None)  # (a stand-in STT may have none)
             async def from_phone():
                 while not session.done.is_set():
                     kind, data = live.browser_message(await ws.receive())
                     if kind == "audio":
+                        await stt.send(data)  # (first: a commit from voice() must include this frame)
                         await session.voice(data)  # (pauses her at once if talked over)
-                        await stt.send(data)
                     elif kind in ("hangup", "closed"):
                         session.ended_by = session.ended_by or "customer"
                         session.done.set()

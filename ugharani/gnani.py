@@ -271,6 +271,13 @@ def _realtime() -> Realtime:
     return _realtimes[loop]
 
 
+async def close_tts() -> None:
+    """Close this loop's Timbre websocket (the app shutting down)."""
+    realtime = _realtimes.pop(asyncio.get_running_loop(), None)
+    if realtime is not None and realtime.ws is not None:
+        await realtime.ws.close()
+
+
 async def warm_tts() -> None:
     """Open Timbre's websocket now (a call is ringing), so her first new sentence doesn't wait ~2 s."""
     if tts_transport() == "websocket":

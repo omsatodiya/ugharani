@@ -1,6 +1,7 @@
 # Plan: a Gujarati pilot that works, on a zero budget
 
-Status: **draft for discussion** (2026-11-15). Nothing here is built yet.
+Status: agreed 2026-11-15; Phases 0-3 are merged, Phase 4 is in review (Dec 1). Each phase's
+"Done" note below says what was built and measured.
 
 Goal: કાવ્યા calls real Genius Polyplast dealers in Gujarati (Hindi when they speak it), never says
 anything outside the owner's limits, sounds like a person on the phone, and every outcome reaches
@@ -418,7 +419,8 @@ sound ("જી.", a clip) waits for Gemini, so it is ~2.2-2.6 s after the custom
 - **Done when**: 10 scripted calls (`scripts/live_call.py`, real Gnani, Gemini and Timbre) have
   a median first sound ≤ 1.5 s after the customer stops and no turn over 3 s; and a browser
   call by a person to confirm it feels right.
-- **Done (Dec 1)**: 10 scripted real calls, 44 answered turns: first sound median 0.67 s,
+- **Scripted target met (Dec 1)**; open until a person makes a browser call. 10 scripted real
+  calls, 44 answered turns: first sound median 0.67 s,
   slowest 1.89 s (was 2.3-2.5 s); real words median 1.47 s. Timbre's websocket replaced SSE
   (first audio 0.41 s against 1.48 s), with SSE as the fallback. Five call bugs found on the way
   and fixed (docs/live-calls.md, "Faster replies"). Gemini's implicit cache took nothing. Still

@@ -523,6 +523,8 @@ class LiveCall:
                     hang |= end
                     if not text:
                         continue
+                    if timing is not None:
+                        timing.mark("llm", self._now())  # (Gemini's first segment, said or stopped)
                     if why := guard.problem(text, self.settings, self.customer, convo, self.today):
                         # Outside the owner's limits: never said. A hand-over instead, and the rest
                         # of this reply is dropped (it would follow from what she didn't say).
@@ -542,8 +544,6 @@ class LiveCall:
                             continue  # the filler already acknowledged
                         text = drop_ack(text)
                     log.info("turn: segment ready %.2fs after the customer: %s", self._now() - heard_at, text[:40])
-                    if timing is not None:
-                        timing.mark("llm", self._now())
                     await ready.put((text, self._fetch(text, fetching)))
                 await ready.put(None)
             except Exception as e:
@@ -617,14 +617,12 @@ class LiveCall:
             self._again = False
             self._turn = asyncio.create_task(self._reply())
 
-    def _turn_timing(self, event: dict, committed: bool) -> TurnTiming:
+    def _turn_timing(self, event: dict, committed: bool, stopped: float | None) -> TurnTiming:
         """The timing for answering this transcript: from when our detector heard them stop, or
         (it didn't: still talking, or a split sentence) from Gnani's silence and its own latency."""
-        now = self._now()
-        stopped, estimated = self._stopped_at, False
+        now, estimated = self._now(), False
         if self._voice.active or stopped is None or not now - STOP_SEEN <= stopped <= now:
             stopped, estimated = now - GNANI_SILENCE - (event.get("latency") or 0) / 1000, True
-        self._stopped_at = None  # (each stop ends one utterance)
         return TurnTiming(stopped, estimated, now, self._started, committed)
 
     def _end_timing(self, timing: TurnTiming | None) -> None:
@@ -840,6 +838,7 @@ class LiveCall:
         elif kind == "transcript":
             started, self._heard_at = self._heard_at, None
             committed, self._committed = self._committed, False
+            stopped_at, self._stopped_at = self._stopped_at, None  # (each transcript ends one utterance)
             if started is None:  # no speech_start seen: judge by now
                 self._lead, self._over_agent = self._left(), self._agent_audible()
             paused = self._paused_at is not None
@@ -884,7 +883,7 @@ class LiveCall:
             self._hold_until = 0.0
             self.heard_language = event.get("detected_language_code")
             self._add("customer", text)
-            self._answer_to = self._turn_timing(event, committed)
+            self._answer_to = self._turn_timing(event, committed, stopped_at)
             await self._send_event({"type": "line", "who": "customer", "text": text})
             if self._stage == "talk" and asks_to_hold(text):
                 log.info("call: asked to hold: %s", text)

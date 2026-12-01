@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+import httpx
 import websockets
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -77,17 +78,21 @@ class Realtime:
         return first, time.monotonic() - t0, size / 32000
 
 
+async def connect(url: str, key: str):
+    return await websockets.connect(url, additional_headers={"X-API-Key-ID": key}, open_timeout=10,
+                                    max_size=2**22)
+
+
 async def main(rounds: int) -> None:
     s = get_settings()
-    url = s.gnani_base_url.replace("https://", "wss://") + "/api/v1/tts"
+    url = s.gnani_base_url.replace("https://", "wss://").replace("http://", "ws://") + "/api/v1/tts"
     times: dict[str, list[tuple[float, float, float]]] = {"sse": [], "websocket": []}
     connect_times = []
     for r in range(rounds):
         t0 = time.monotonic()
-        async with websockets.connect(url, additional_headers={"X-API-Key-ID": s.gnani_api_key},
-                                      open_timeout=10, max_size=2**22) as ws:
-            connect_times.append(time.monotonic() - t0)
-            realtime = Realtime(ws)
+        realtime = Realtime(await connect(url, s.gnani_api_key))
+        connect_times.append(time.monotonic() - t0)
+        try:
             for i, text in enumerate(SENTENCES):
                 order = ["sse", "websocket"] if (i + r) % 2 == 0 else ["websocket", "sse"]
                 got = {}
@@ -95,14 +100,20 @@ async def main(rounds: int) -> None:
                     try:
                         got[way] = await asyncio.wait_for(
                             sse_first(text) if way == "sse" else realtime.first(text), timeout=20)
-                    except (TimeoutError, gnani.GnaniError) as e:
+                    except (TimeoutError, gnani.GnaniError, websockets.ConnectionClosed, OSError,
+                            httpx.HTTPError) as e:
                         print(f"round {r + 1}: {way} FAILED ({e!r}): {text[:40]}")
                         got[way] = None
+                        if way == "websocket":  # (its tail would be read as the next answer)
+                            await realtime.ws.close()
+                            realtime = Realtime(await connect(url, s.gnani_api_key))
                         continue
                     times[way].append(got[way])
                 print(f"round {r + 1}: " + "  ".join(
                     f"{w} first {g[0]:.2f}s done {g[1]:.2f}s ({g[2] / g[1]:.1f}x)" if g else f"{w} failed"
                     for w, g in got.items()) + f"  {text[:30]}")
+        finally:
+            await realtime.ws.close()
     print()
     for way, values in times.items():
         if not values:
@@ -118,4 +129,7 @@ async def main(rounds: int) -> None:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--rounds", type=int, default=2)
-    asyncio.run(main(ap.parse_args().rounds))
+    args = ap.parse_args()
+    if args.rounds < 1:
+        ap.error("--rounds must be at least 1")
+    asyncio.run(main(args.rounds))
